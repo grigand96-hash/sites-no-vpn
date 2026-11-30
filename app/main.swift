@@ -3,6 +3,8 @@ import Combine
 import AppKit
 import ServiceManagement
 import WebKit
+import CommonCrypto
+import Security
 
 let home = FileManager.default.homeDirectoryForCurrentUser
 let dataDir: URL = {
@@ -397,6 +399,16 @@ struct ContentView: View {
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(height: 110)
+                    HStack(spacing: 4) {
+                        Image(systemName: BrowserCookies.safariReadable ? "checkmark.circle.fill" : "safari")
+                            .foregroundStyle(BrowserCookies.safariReadable ? .green : .secondary)
+                        Text(BrowserCookies.safariReadable ? "Куки Safari доступны" : "Куки Safari: нужен «Полный доступ к диску»")
+                        if !BrowserCookies.safariReadable {
+                            Button("Открыть настройки") {
+                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                            }.buttonStyle(.link)
+                        }
+                    }.font(.caption)
                     if m.installed {
                         Button("Выключить и удалить службу") { m.uninstall() }.buttonStyle(.link).font(.caption)
                     }
@@ -425,6 +437,255 @@ struct ContentView: View {
         .frame(width: 380)
         .onAppear { m.load(); m.refresh() }
         .onReceive(timer) { _ in if !m.busy { m.refresh() } }
+    }
+}
+
+// MARK: - Куки из браузеров, чтобы в окне проверки не входить заново.
+//
+// Firefox и его форки: обычная SQLite-база, читается как есть.
+// Chromium (Chrome, Яндекс, Arc, Brave, Edge, Opera, Vivaldi): значения зашифрованы AES-ключом
+//   из Связки ключей; macOS один раз спросит разрешение на этот ключ.
+// Safari: файл Cookies.binarycookies, доступен только при «Полном доступе к диску».
+// Берём куки только проверяемого сайта и его поддоменов, из самого свежего браузера, где они есть.
+
+enum BrowserCookies {
+    enum Kind { case firefox, chromium(service: String, account: String), safari }
+    struct Source { let browser: String; let kind: Kind; let path: URL; let date: Date }
+
+    static let support = home.appendingPathComponent("Library/Application Support")
+    static let firefoxFamily = [("Zen", "zen/Profiles"), ("Firefox", "Firefox/Profiles"), ("LibreWolf", "librewolf/Profiles"),
+                                ("Floorp", "Floorp/Profiles"), ("Waterfox", "Waterfox/Profiles")]
+    static let chromiumFamily = [("Chrome", "Google/Chrome", "Chrome Safe Storage", "Chrome"),
+                                 ("Яндекс Браузер", "Yandex/YandexBrowser", "Yandex Safe Storage", "Yandex"),
+                                 ("Arc", "Arc/User Data", "Arc Safe Storage", "Arc"),
+                                 ("Brave", "BraveSoftware/Brave-Browser", "Brave Safe Storage", "Brave"),
+                                 ("Edge", "Microsoft Edge", "Microsoft Edge Safe Storage", "Microsoft Edge"),
+                                 ("Opera", "com.operasoftware.Opera", "Opera Safe Storage", "Opera"),
+                                 ("Vivaldi", "Vivaldi", "Vivaldi Safe Storage", "Vivaldi"),
+                                 ("Chromium", "Chromium", "Chromium Safe Storage", "Chromium")]
+    static let safariFile = home.appendingPathComponent("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies")
+
+    /// Можно ли читать куки Safari (дан «Полный доступ к диску»).
+    static var safariReadable: Bool { FileManager.default.isReadableFile(atPath: safariFile.path) }
+
+    static func modDate(_ u: URL) -> Date {
+        [u, URL(fileURLWithPath: u.path + "-wal")]
+            .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }.max() ?? .distantPast
+    }
+
+    static func sources() -> [Source] {
+        let fm = FileManager.default
+        var res: [Source] = []
+        for (name, rel) in firefoxFamily {
+            let dir = support.appendingPathComponent(rel)
+            for prof in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                let db = dir.appendingPathComponent(prof).appendingPathComponent("cookies.sqlite")
+                if fm.fileExists(atPath: db.path) { res.append(Source(browser: name, kind: .firefox, path: db, date: modDate(db))) }
+            }
+        }
+        for (name, rel, service, account) in chromiumFamily {
+            let dir = support.appendingPathComponent(rel)
+            for prof in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where prof == "Default" || prof.hasPrefix("Profile") {
+                for sub in ["Network/Cookies", "Cookies"] {
+                    let db = dir.appendingPathComponent(prof).appendingPathComponent(sub)
+                    if fm.fileExists(atPath: db.path) {
+                        res.append(Source(browser: name, kind: .chromium(service: service, account: account), path: db, date: modDate(db)))
+                        break
+                    }
+                }
+            }
+        }
+        if safariReadable { res.append(Source(browser: "Safari", kind: .safari, path: safariFile, date: modDate(safariFile))) }
+        return res.sorted { $0.date > $1.date }
+    }
+
+    /// Домен, по которому ищем куки: boosty.to для api.boosty.to, example.co.uk для www.example.co.uk.
+    static func baseDomain(_ site: String) -> String {
+        let parts = site.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }.split(separator: ".")
+        let n = parts.count >= 3 && parts[parts.count - 2].count <= 3 && parts.last!.count == 2 ? 3 : 2
+        return parts.suffix(n).joined(separator: ".")
+    }
+
+    static func matches(_ host: String, _ base: String) -> Bool {
+        let h = host.hasPrefix(".") ? String(host.dropFirst()) : host
+        return h == base || h.hasSuffix("." + base)
+    }
+
+    static func load(for site: String) -> (String, [HTTPCookie]) {
+        let base = baseDomain(site)
+        guard !base.isEmpty else { return ("", []) }
+        for src in sources() {
+            let c: [HTTPCookie]
+            switch src.kind {
+            case .firefox: c = firefox(src.path, base)
+            case let .chromium(service, account): c = chromium(src.path, base, service: service, account: account)
+            case .safari: c = safari(src.path, base)
+            }
+            if !c.isEmpty { return (src.browser, c) }
+        }
+        return ("", [])
+    }
+
+    /// Читает копию базы: браузер держит свою открытой. Копия удаляется сразу.
+    static func query(_ db: URL, _ sql: String) -> [[String: Any]] {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("browser-cookies-\(UUID().uuidString)")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        for suffix in ["", "-wal"] where fm.fileExists(atPath: db.path + suffix) {
+            try? fm.copyItem(atPath: db.path + suffix, toPath: tmp.path + "/c" + suffix)
+        }
+        let (code, out) = sh("/usr/bin/sqlite3", ["-json", tmp.path + "/c", sql])
+        guard code == 0, let data = out.data(using: .utf8) else { return [] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+    }
+
+    static func cookie(name: String, value: String, host: String, path: String, expires: Double?,
+                       secure: Bool, httpOnly: Bool, sameSite: Int?) -> HTTPCookie? {
+        if let e = expires, e < Date().timeIntervalSince1970 { return nil }
+        var p: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: host, .path: path.isEmpty ? "/" : path]
+        if let e = expires { p[.expires] = Date(timeIntervalSince1970: e) }
+        if secure { p[.secure] = "TRUE" }
+        if httpOnly { p[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+        if sameSite == 1 { p[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax }
+        if sameSite == 2 { p[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict }
+        return HTTPCookie(properties: p)
+    }
+
+    static func num(_ v: Any?) -> Double { (v as? NSNumber)?.doubleValue ?? 0 }
+
+    // MARK: Firefox
+
+    static func firefox(_ db: URL, _ base: String) -> [HTTPCookie] {
+        let rows = query(db, "select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies "
+                         + "where originAttributes = '' and (host = '\(base)' or host like '%.\(base)')")
+        return rows.compactMap { r in
+            guard let name = r["name"] as? String, let value = r["value"] as? String, let host = r["host"] as? String else { return nil }
+            var exp = num(r["expiry"])
+            if exp > 1e11 { exp /= 1000 }  // новые версии хранят миллисекунды
+            return cookie(name: name, value: value, host: host, path: r["path"] as? String ?? "/", expires: exp,
+                          secure: num(r["isSecure"]) == 1, httpOnly: num(r["isHttpOnly"]) == 1, sameSite: Int(num(r["sameSite"])))
+        }
+    }
+
+    // MARK: Chromium
+
+    static var keys: [String: Data] = [:]
+
+    /// Пароль браузера из Связки ключей. Здесь macOS и показывает окно «Разрешить».
+    static func chromiumKey(service: String, account: String) -> Data? {
+        if let k = keys[service] { return k }
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let pass = out as? Data else { return nil }
+        var key = Data(count: kCCKeySizeAES128)
+        let salt = Array("saltysalt".utf8)
+        let ok = key.withUnsafeMutableBytes { k in
+            pass.withUnsafeBytes { p in
+                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), p.bindMemory(to: Int8.self).baseAddress, pass.count,
+                                     salt, salt.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1003,
+                                     k.bindMemory(to: UInt8.self).baseAddress, kCCKeySizeAES128)
+            }
+        }
+        guard ok == kCCSuccess else { return nil }
+        keys[service] = key
+        return key
+    }
+
+    static func aesDecrypt(_ data: Data, key: Data) -> Data? {
+        let iv = [UInt8](repeating: 0x20, count: kCCBlockSizeAES128)
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let outCount = out.count
+        let st = out.withUnsafeMutableBytes { o in
+            data.withUnsafeBytes { d in
+                key.withUnsafeBytes { k in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
+                            k.baseAddress, key.count, iv, d.baseAddress, data.count, o.baseAddress, outCount, &moved)
+                }
+            }
+        }
+        guard st == kCCSuccess else { return nil }
+        return out.prefix(moved)
+    }
+
+    static func hexData(_ s: String) -> Data {
+        var d = Data(capacity: s.count / 2)
+        var i = s.startIndex
+        while i < s.endIndex, let j = s.index(i, offsetBy: 2, limitedBy: s.endIndex) {
+            if let b = UInt8(s[i..<j], radix: 16) { d.append(b) }
+            i = j
+        }
+        return d
+    }
+
+    static func chromium(_ db: URL, _ base: String, service: String, account: String) -> [HTTPCookie] {
+        let rows = query(db, "select host_key, name, value, hex(encrypted_value) as ev, path, expires_utc, is_secure, is_httponly, samesite, "
+                         + "(select value from meta where key = 'version') as ver from cookies "
+                         + "where host_key = '\(base)' or host_key like '%.\(base)'")
+        guard !rows.isEmpty, let key = chromiumKey(service: service, account: account) else { return [] }
+        return rows.compactMap { r in
+            guard let name = r["name"] as? String, let host = r["host_key"] as? String else { return nil }
+            var value = r["value"] as? String ?? ""
+            let enc = hexData(r["ev"] as? String ?? "")
+            if value.isEmpty, enc.count > 3, enc.prefix(3) == Data("v10".utf8) {
+                guard var plain = aesDecrypt(enc.dropFirst(3), key: key) else { return nil }
+                // С версии базы 24 перед значением лежит SHA-256 домена (32 байта).
+                let ver = Int(r["ver"] as? String ?? "") ?? Int(num(r["ver"]))
+                if ver >= 24, plain.count >= 32 { plain = plain.dropFirst(32) }
+                guard let v = String(data: plain, encoding: .utf8) else { return nil }
+                value = v
+            }
+            guard !value.isEmpty else { return nil }
+            let t = num(r["expires_utc"])  // микросекунды с 1601 года, 0 — до закрытия браузера
+            let exp: Double? = t > 0 ? t / 1_000_000 - 11_644_473_600 : nil
+            let ss = Int(num(r["samesite"]))
+            return cookie(name: name, value: value, host: host, path: r["path"] as? String ?? "/", expires: exp,
+                          secure: num(r["is_secure"]) == 1, httpOnly: num(r["is_httponly"]) == 1, sameSite: ss >= 1 ? ss : nil)
+        }
+    }
+
+    // MARK: Safari
+
+    static func safari(_ file: URL, _ base: String) -> [HTTPCookie] {
+        guard let d = try? Data(contentsOf: file), d.count > 8, d.prefix(4) == Data("cook".utf8) else { return [] }
+        let b = [UInt8](d)
+        func be32(_ o: Int) -> Int { o + 4 <= b.count ? Int(b[o]) << 24 | Int(b[o+1]) << 16 | Int(b[o+2]) << 8 | Int(b[o+3]) : 0 }
+        func le32(_ o: Int) -> Int { o + 4 <= b.count ? Int(b[o]) | Int(b[o+1]) << 8 | Int(b[o+2]) << 16 | Int(b[o+3]) << 24 : 0 }
+        func le64d(_ o: Int) -> Double {
+            guard o + 8 <= b.count else { return 0 }
+            var v: UInt64 = 0
+            for i in 0..<8 { v |= UInt64(b[o + i]) << (8 * UInt64(i)) }
+            return Double(bitPattern: v)
+        }
+        func cstr(_ o: Int) -> String {
+            guard o < b.count else { return "" }
+            var e = o
+            while e < b.count && b[e] != 0 { e += 1 }
+            return String(decoding: b[o..<e], as: UTF8.self)
+        }
+        let pages = be32(4)
+        var sizes: [Int] = []
+        for i in 0..<pages { sizes.append(be32(8 + i * 4)) }
+        var pageStart = 8 + pages * 4
+        var res: [HTTPCookie] = []
+        for size in sizes {
+            let n = le32(pageStart + 4)
+            for i in 0..<n {
+                let c = pageStart + le32(pageStart + 8 + i * 4)
+                let flags = le32(c + 8)
+                let host = cstr(c + le32(c + 16))
+                guard matches(host, base) else { continue }
+                let exp = le64d(c + 40) + 978_307_200  // секунды с 2001 года
+                if let k = cookie(name: cstr(c + le32(c + 20)), value: cstr(c + le32(c + 28)), host: host,
+                                  path: cstr(c + le32(c + 24)), expires: exp,
+                                  secure: flags & 1 != 0, httpOnly: flags & 4 != 0, sameSite: nil) { res.append(k) }
+            }
+            pageStart += size
+        }
+        return res
     }
 }
 
@@ -472,7 +733,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
         baseline = Probe.webkitIPs()
         let store = cfg.websiteDataStore.httpCookieStore
         DispatchQueue.global().async {
-            let (browser, cookies) = Probe.browserCookies(for: site)
+            let (browser, cookies) = BrowserCookies.load(for: site)
             DispatchQueue.main.async {
                 let g = DispatchGroup()
                 for c in cookies { g.enter(); store.setCookie(c) { g.leave() } }
@@ -483,68 +744,6 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollConnections() }
-    }
-
-    /// Куки сайта (и его поддоменов) из Zen или Firefox, чтобы не входить заново.
-    /// Читаем копию базы: браузер держит её открытой. Chrome и Safari шифруют куки, их не трогаем.
-    static let cookieBrowsers = [("Zen", "zen/Profiles"), ("Firefox", "Firefox/Profiles"),
-                                 ("LibreWolf", "librewolf/Profiles"), ("Floorp", "Floorp/Profiles"), ("Waterfox", "Waterfox/Profiles")]
-
-    static func browserCookies(for site: String) -> (String, [HTTPCookie]) {
-        let fm = FileManager.default
-        let support = home.appendingPathComponent("Library/Application Support")
-        var dbs: [(String, URL, Date)] = []
-        for (name, rel) in cookieBrowsers {
-            let dir = support.appendingPathComponent(rel)
-            for prof in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-                let db = dir.appendingPathComponent(prof).appendingPathComponent("cookies.sqlite")
-                guard fm.fileExists(atPath: db.path) else { continue }
-                let wal = URL(fileURLWithPath: db.path + "-wal")
-                let date = [db, wal].compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }.max() ?? .distantPast
-                dbs.append((name, db, date))
-            }
-        }
-        // Самый свежий профиль, где у сайта есть куки.
-        for (name, db, _) in dbs.sorted(by: { $0.2 > $1.2 }) {
-            let c = cookies(from: db, site: site)
-            if !c.isEmpty { return (name, c) }
-        }
-        return ("", [])
-    }
-
-    static func cookies(from db: URL, site: String) -> [HTTPCookie] {
-        let fm = FileManager.default
-        let parts = site.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }.split(separator: ".")
-        let n = parts.count >= 3 && parts[parts.count - 2].count <= 3 && parts.last!.count == 2 ? 3 : 2
-        let base = parts.suffix(n).joined(separator: ".")
-        guard !base.isEmpty else { return [] }
-        let tmp = fm.temporaryDirectory.appendingPathComponent("browser-cookies-\(UUID().uuidString)")
-        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
-        for suffix in ["", "-wal"] {
-            let src = db.path + suffix
-            if fm.fileExists(atPath: src) { try? fm.copyItem(atPath: src, toPath: tmp.path + "/c.sqlite" + suffix) }
-        }
-        let q = "select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies "
-            + "where originAttributes = '' and (host = '\(base)' or host like '%.\(base)')"
-        let (code, out) = sh("/usr/bin/sqlite3", ["-json", tmp.path + "/c.sqlite", q])
-        guard code == 0, let data = out.data(using: .utf8),
-              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        return rows.compactMap { r in
-            guard let name = r["name"] as? String, let value = r["value"] as? String, let host = r["host"] as? String else { return nil }
-            var exp = (r["expiry"] as? NSNumber)?.doubleValue ?? 0
-            if exp > 1e11 { exp /= 1000 }  // новые версии хранят миллисекунды
-            var props: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: host,
-                .path: r["path"] as? String ?? "/", .expires: Date(timeIntervalSince1970: exp)]
-            if (r["isSecure"] as? NSNumber)?.intValue == 1 { props[.secure] = "TRUE" }
-            if (r["isHttpOnly"] as? NSNumber)?.intValue == 1 { props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
-            switch (r["sameSite"] as? NSNumber)?.intValue {
-            case 1: props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-            case 2: props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
-            default: break
-            }
-            return exp > Date().timeIntervalSince1970 ? HTTPCookie(properties: props) : nil
-        }
     }
 
     static func open(site: String, url: String) {
@@ -697,6 +896,12 @@ struct SitesApp: App {
     // Для разработки: `open -a "Сайты без VPN" --args --window` показывает то же окно отдельно.
     static var devWindow: NSWindow?
     init() {
+        // Для разработки: `SitesNoVPN --cookies example.com` печатает, из какого браузера и сколько куки нашлось.
+        if let i = CommandLine.arguments.firstIndex(of: "--cookies"), i + 1 < CommandLine.arguments.count {
+            let (b, c) = BrowserCookies.load(for: CommandLine.arguments[i + 1])
+            print("\(b.isEmpty ? "нигде" : b): \(c.count)")
+            exit(0)
+        }
         guard CommandLine.arguments.contains("--window") else { return }
         DispatchQueue.main.async {
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)

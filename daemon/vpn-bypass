@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -I
+"""vpn-bypass: отправляет указанные подсети через обычный роутер (Wi-Fi/Ethernet), мимо VPN.
+
+Запускается от root службой launchd local.sites-no-vpn.bypass: при старте, каждые 15 секунд,
+при смене сети и при изменении списка.
+
+    vpn-bypass /путь/к/bypass-cidrs.txt [--check]
+
+Список подсетей — по одной CIDR на строку. С флагом --check ничего не меняет,
+только печатает, что сделал бы.
+"""
+import ipaddress as ip
+import re
+import subprocess as sp
+import sys
+
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+STATE = "/var/db/vpn-bypass.state"
+DRY = "--check" in sys.argv
+
+
+def sh(*args):
+    return sp.run(args, capture_output=True, text=True).stdout
+
+
+def run(*args):
+    if DRY:
+        print("would run:", " ".join(args))
+    else:
+        sp.run(args, capture_output=True)
+
+
+def physical_gateway():
+    """Шлюз основного физического интерфейса (en*), даже когда VPN забрал маршрут по умолчанию."""
+    for line in sh("/usr/sbin/netstat", "-rn", "-f", "inet").splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[0] == "default" and re.fullmatch(r"en\d+", p[3]) \
+                and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", p[1]):
+            return p[1], p[3]
+    return None, None
+
+
+def route_of(host):
+    out = sh("/sbin/route", "-n", "get", host)
+    gw = re.search(r"gateway:\s*(\S+)", out)
+    iface = re.search(r"interface:\s*(\S+)", out)
+    return (gw.group(1) if gw else None), (iface.group(1) if iface else None)
+
+
+def read_nets(path):
+    nets = []
+    try:
+        for line in open(path):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            try:
+                n = ip.ip_network(line, strict=False)
+            except ValueError:
+                continue
+            # Только публичные IPv4, не шире /8 — защита от случайного «весь интернет».
+            if n.version == 4 and n.prefixlen >= 8 and n.is_global:
+                nets.append(n)
+    except FileNotFoundError:
+        pass
+    return nets
+
+
+def main():
+    if not ARGS:
+        sys.exit("usage: vpn-bypass /path/to/bypass-cidrs.txt [--check]")
+    want = read_nets(ARGS[0])
+    old = read_nets(STATE)
+    gw, iface = physical_gateway()
+
+    for n in old:
+        if n not in want:
+            run("/sbin/route", "-n", "delete", "-net", str(n))
+
+    if gw:
+        for n in want:
+            host = str(n.network_address + 1)
+            cur_gw, cur_if = route_of(host)
+            if (cur_gw, cur_if) != (gw, iface):
+                run("/sbin/route", "-n", "delete", "-net", str(n))
+                run("/sbin/route", "-n", "add", "-net", str(n), gw)
+
+        # Убираем закэшированные маршруты к отдельным адресам через VPN внутри наших подсетей:
+        # они точнее подсети и иначе перехватывают трафик.
+        for line in sh("/usr/sbin/netstat", "-rn", "-f", "inet").splitlines():
+            p = line.split()
+            if len(p) >= 4 and "W" in p[2] and p[3].startswith("utun"):
+                try:
+                    a = ip.ip_address(p[0])
+                except ValueError:
+                    continue
+                if any(a in n for n in want):
+                    run("/sbin/route", "-n", "delete", p[0])
+
+    if not DRY:
+        with open(STATE, "w") as f:
+            f.write("".join(f"{n}\n" for n in want))
+
+
+if __name__ == "__main__":
+    main()

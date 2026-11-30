@@ -1,0 +1,727 @@
+import SwiftUI
+import Combine
+import AppKit
+import ServiceManagement
+import WebKit
+
+let home = FileManager.default.homeDirectoryForCurrentUser
+let dataDir: URL = {
+    // SITES_NO_VPN_DATA — другая папка данных (для разработки и скриншотов).
+    let env = ProcessInfo.processInfo.environment["SITES_NO_VPN_DATA"]
+    let d = env.map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent("Library/Application Support/SitesNoVPN")
+    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    return d
+}()
+let sitesURL = dataDir.appendingPathComponent("sites.txt")
+let cidrsURL = dataDir.appendingPathComponent("bypass-cidrs.txt")
+let cacheURL = home.appendingPathComponent("Library/Caches/sites-no-vpn-as.json")
+let scriptURL = Bundle.main.url(forResource: "resolve-sites", withExtension: "py")!
+let daemonLabel = "local.sites-no-vpn.bypass"
+/// Убирает службы vpn-bypass под другими именами (из ранних версий), кроме текущей.
+let legacyCleanup = "for f in /Library/LaunchDaemons/*.vpn-bypass.plist; do [ -e \"$f\" ] && [ \"$f\" != \(installedPlist) ] "
+    + "&& { launchctl bootout system \"$f\" 2>/dev/null; rm -f \"$f\"; }; done; "
+let installedDaemon = "/usr/local/libexec/vpn-bypass"
+let installedPlist = "/Library/LaunchDaemons/\(daemonLabel).plist"
+
+/// python3, dig и whois есть в macOS, но python3 работает только с Command Line Tools.
+func hasPython() -> Bool { sh("/usr/bin/xcode-select", ["-p"]).0 == 0 }
+
+/// Описание службы launchd: следит за списком подсетей этого пользователя.
+func daemonPlist() -> String {
+    let list = cidrsURL.path.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+    return """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key><string>\(daemonLabel)</string>
+      <key>ProgramArguments</key>
+      <array><string>\(installedDaemon)</string><string>\(list)</string></array>
+      <key>RunAtLoad</key><true/>
+      <key>StartInterval</key><integer>15</integer>
+      <key>WatchPaths</key>
+      <array>
+        <string>\(list)</string>
+        <string>/Library/Preferences/SystemConfiguration/com.apple.network.identification.plist</string>
+      </array>
+      <key>StandardErrorPath</key><string>/var/log/vpn-bypass.log</string>
+    </dict>
+    </plist>
+
+    """
+}
+
+func sh(_ path: String, _ args: [String]) -> (Int32, String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home.path]
+    let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+    do { try p.run() } catch { return (-1, "\(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+/// Русское склонение: plural(5, "сайт", "сайта", "сайтов") -> "5 сайтов".
+func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
+    let m10 = n % 10, m100 = n % 100
+    let w = m10 == 1 && m100 != 11 ? one : (2...4).contains(m10) && !(12...14).contains(m100) ? few : many
+    return "\(n) \(w)"
+}
+
+struct NetStatus: Identifiable { let id: String; let ok: Bool }
+
+/// Сайт и привязанные к нему дополнительные адреса (плеер, видео, статика).
+struct Site: Identifiable, Equatable { var name: String; var extras: [String] = []; var id: String { name } }
+let parentMark = "# ← "
+
+final class Model: ObservableObject {
+    @Published var sites: [Site] = []
+    @Published var newSite = ""
+    @Published var log = ""
+    @Published var busy = false
+    @Published var nets: [NetStatus] = []
+    @Published var installed = false
+    @Published var error = ""
+    @Published var python = true  // уточняется в refresh()
+
+    static let shared = Model()
+    init() { load(); DispatchQueue.main.async { self.refresh() } }
+
+    func load() {
+        let text = (try? String(contentsOf: sitesURL, encoding: .utf8)) ?? ""
+        var res: [Site] = []
+        for raw in text.split(separator: "\n").map(String.init) {
+            let parts = raw.components(separatedBy: parentMark)
+            let value = (parts[0].split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            if parts.count > 1, let i = res.firstIndex(where: { $0.name == parts[1].trimmingCharacters(in: .whitespaces) }) {
+                res[i].extras.append(value)
+            } else {
+                res.append(Site(name: value))
+            }
+        }
+        sites = res
+    }
+
+    func save() {
+        var out = "# Сайты, которые должны открываться БЕЗ VPN. Редактируется из приложения «Сайты без VPN».\n"
+        out += "# Строки с «← сайт» — адреса, найденные проверкой этого сайта (плеер, видео и т. п.).\n"
+        for s in sites {
+            out += s.name + "\n"
+            for e in s.extras { out += "\(e)  \(parentMark)\(s.name)\n" }
+        }
+        try? out.write(to: sitesURL, atomically: true, encoding: .utf8)
+    }
+
+    func add() {
+        var s = newSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let u = URL(string: s), let host = u.host { s = host }
+        if s.hasPrefix("www.") { s.removeFirst(4) }
+        s = s.split(separator: "/").first.map(String.init) ?? s
+        let url = newSite.contains("://") ? newSite.trimmingCharacters(in: .whitespacesAndNewlines) : "https://\(s)"
+        newSite = ""
+        guard !s.isEmpty else { return }
+        guard !sites.contains(where: { $0.name == s }) else { Probe.open(site: s, url: url); return }
+        sites.append(Site(name: s)); save()
+        // Окно открываем, когда сайт уже идёт мимо VPN: иначе страница загрузится через VPN и проверка будет нечестной.
+        apply {
+            DispatchQueue.global().async {
+                for _ in 0..<15 {
+                    let out = sh("/sbin/route", ["-n", "get", s]).1
+                    if out.contains("interface: en") { break }
+                    Thread.sleep(forTimeInterval: 1)
+                }
+                DispatchQueue.main.async { Probe.open(site: s, url: url) }
+            }
+        }
+    }
+
+    func addExtras(_ site: String, _ entries: [String]) {
+        guard let i = sites.firstIndex(where: { $0.name == site }) else { return }
+        for e in entries where !sites[i].extras.contains(e) && e != site { sites[i].extras.append(e) }
+        save(); apply()
+    }
+
+    func remove(_ s: String) { sites.removeAll { $0.name == s }; save(); apply() }
+
+    /// Есть ли маршрут подсети через физический интерфейс (en*), а не через VPN (utun*).
+    func refresh() {
+        python = hasPython()
+        installed = daemonIsCurrent()
+        let text = (try? String(contentsOf: cidrsURL, encoding: .utf8)) ?? ""
+        nets = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }.map { cidr in
+            let base = cidr.split(separator: "/").first.map(String.init) ?? cidr
+            var parts = base.split(separator: ".").compactMap { Int($0) }
+            if parts.count == 4 { parts[3] += 1 }
+            let host = parts.map(String.init).joined(separator: ".")
+            let out = sh("/sbin/route", ["-n", "get", host]).1
+            let iface = out.components(separatedBy: "\n").first { $0.contains("interface:") }?
+                .components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? ""
+            return NetStatus(id: cidr, ok: iface.hasPrefix("en"))
+        }
+    }
+
+    var bundledDaemon: URL { Bundle.main.url(forResource: "vpn-bypass", withExtension: nil)! }
+
+    func daemonIsCurrent() -> Bool {
+        FileManager.default.contentsEqual(atPath: installedDaemon, andPath: bundledDaemon.path)
+            && (try? String(contentsOfFile: installedPlist, encoding: .utf8)) == daemonPlist()
+    }
+
+    func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    /// Ставит службу от root. macOS сама спросит пароль администратора.
+    func installDaemon() -> Bool {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("\(daemonLabel).plist")
+        guard (try? daemonPlist().write(to: tmp, atomically: true, encoding: .utf8)) != nil else { return false }
+        let cmd = legacyCleanup + [
+            "mkdir -p /usr/local/libexec",
+            "install -o root -g wheel -m 755 \(q(bundledDaemon.path)) \(installedDaemon)",
+            "install -o root -g wheel -m 644 \(q(tmp.path)) \(installedPlist)",
+            "(launchctl bootout system/\(daemonLabel) 2>/dev/null; true)",
+            "launchctl bootstrap system \(installedPlist)",
+        ].joined(separator: " && ")
+        return runAdmin(cmd)
+    }
+
+    func uninstall() {
+        let cmd = legacyCleanup + "launchctl bootout system/\(daemonLabel) 2>/dev/null; rm -f \(installedPlist); "
+            + "for n in $(cat /var/db/vpn-bypass.state 2>/dev/null); do route -n delete -net $n; done; "
+            + "rm -f \(installedDaemon) /var/db/vpn-bypass.state; true"
+        _ = runAdmin(cmd)
+        refresh()
+    }
+
+    func runAdmin(_ cmd: String) -> Bool {
+        let esc = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(esc)\" with administrator privileges with prompt \"«Сайты без VPN» ставит службу, которая пускает выбранные сайты мимо VPN.\""
+        let (code, out) = sh("/usr/bin/osascript", ["-e", script])
+        if code != 0 { DispatchQueue.main.async { self.error = out.contains("-128") ? "Отменено." : out } }
+        return code == 0
+    }
+
+    func apply(then done: (() -> Void)? = nil) {
+        busy = true; error = ""; log = "Ищу адреса сайтов…"
+        DispatchQueue.global().async {
+            let (code, out) = sh("/usr/bin/python3", [scriptURL.path, "--sites", sitesURL.path, "--cidrs-out", cidrsURL.path, "--cache", cacheURL.path])
+            var ok = code == 0
+            if ok && !self.daemonIsCurrent() {
+                ok = self.installDaemon()
+            }
+            Thread.sleep(forTimeInterval: 3) // служба подхватывает изменения сама
+            DispatchQueue.main.async {
+                self.log = out
+                self.busy = false
+                if code != 0 { self.error = "Не удалось найти адреса, см. подробности." }
+                self.refresh()
+                done?()
+            }
+        }
+    }
+}
+
+/// Флажок для вида (вместо @State: он стал макросом, а сборка идёт голым swiftc без плагинов).
+final class Flag: ObservableObject { @Published var on = false }
+
+enum Health { case needTools, notInstalled, busy, empty, ok, waiting }
+
+extension Model {
+    var health: Health {
+        if !python { return .needTools }
+        if busy { return .busy }
+        if ProcessInfo.processInfo.environment["SITES_NO_VPN_DEMO"] != nil { return .ok }  // для скриншотов
+        if !installed { return .notInstalled }
+        if nets.isEmpty { return .empty }
+        return nets.allSatisfy { $0.ok } ? .ok : .waiting
+    }
+}
+
+let brand = LinearGradient(colors: [Color(red: 0.16, green: 0.78, blue: 0.69), Color(red: 0.33, green: 0.38, blue: 0.95)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+
+/// Значок сайта: favicon с самого сайта, пока грузится — буква на цветном круге.
+struct SiteIcon: View {
+    let name: String
+    var color: Color {
+        let h = name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
+        return Color(hue: Double(h % 360) / 360, saturation: 0.55, brightness: 0.85)
+    }
+    var body: some View {
+        AsyncImage(url: URL(string: "https://\(name)/favicon.ico")) { img in
+            img.resizable().interpolation(.high).scaledToFit().padding(5)
+                .background(Circle().fill(.white))
+        } placeholder: {
+            Text(String(name.prefix(1)).uppercased()).font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white).frame(maxWidth: .infinity, maxHeight: .infinity).background(Circle().fill(color))
+        }
+        .frame(width: 30, height: 30).clipShape(Circle())
+        .overlay(Circle().strokeBorder(.primary.opacity(0.08)))
+    }
+}
+
+struct SiteRow: View {
+    let site: Site
+    @ObservedObject var m: Model
+    @StateObject private var hv = Flag()
+    var hover: Bool { hv.on }
+    var body: some View {
+        HStack(spacing: 10) {
+            SiteIcon(name: site.name)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(site.name).font(.system(.body, design: .rounded).weight(.medium))
+                Text(site.extras.isEmpty ? "только сам сайт" : "+ \(plural(site.extras.count, "адрес", "адреса", "адресов")): плеер, видео и т. п.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help(site.extras.joined(separator: "\n"))
+            }
+            Spacer()
+            Group {
+                Button { Probe.open(site: site.name, url: "https://\(site.name)") } label: { Image(systemName: "sparkle.magnifyingglass") }
+                    .help("Проверить сайт и найти, что ещё он грузит").accessibilityLabel("Проверить \(site.name)")
+                Button { m.remove(site.name) } label: { Image(systemName: "trash") }
+                    .help("Убрать вместе с доп. адресами").accessibilityLabel("Убрать \(site.name)")
+            }
+            .buttonStyle(.borderless).foregroundStyle(.secondary).disabled(m.busy)
+            .opacity(hover ? 1 : 0.35)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Color.primary.opacity(0.06) : .clear))
+        .onHover { hv.on = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
+struct StatusCard: View {
+    @ObservedObject var m: Model
+    var look: (String, Color, String, String) {
+        switch m.health {
+        case .needTools: return ("wrench.and.screwdriver.fill", .orange, "Нужны Command Line Tools", "В них python3, без него приложение не найдёт адреса.")
+        case .busy: return ("hourglass", .blue, "Применяю…", "Ищу адреса и обновляю маршруты.")
+        case .notInstalled: return ("bolt.slash.fill", .orange, "Выключено", "Нажмите «Включить», macOS спросит пароль один раз.")
+        case .empty: return ("tray", .secondary, "Список пуст", "Весь трафик идёт через VPN.")
+        case .ok: return ("checkmark.shield.fill", .green, "Работает", "\(plural(m.sites.count, "сайт открывается", "сайта открываются", "сайтов открываются")) мимо VPN.")
+        case .waiting: return ("clock.fill", .orange, "Почти готово", "Часть подсетей ещё идёт через VPN, пара секунд.")
+        }
+    }
+    var body: some View {
+        let (icon, color, title, sub) = look
+        HStack(spacing: 12) {
+            ZStack {
+                Circle().fill(color.opacity(0.18))
+                if m.health == .busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: icon).font(.system(size: 16, weight: .semibold)).foregroundStyle(color) }
+            }.frame(width: 38, height: 38)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(.headline, design: .rounded))
+                Text(sub).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if !m.error.isEmpty { Text(m.error).font(.caption).foregroundStyle(.red).lineLimit(3) }
+            }
+            Spacer(minLength: 4)
+            switch m.health {
+            case .needTools:
+                Button("Установить") { _ = sh("/usr/bin/xcode-select", ["--install"]) }.buttonStyle(.borderedProminent)
+            case .notInstalled:
+                Button("Включить") { m.apply() }.buttonStyle(.borderedProminent).tint(.green)
+            case .busy: EmptyView()
+            default:
+                Button { m.apply() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless).help("Обновить адреса сайтов").accessibilityLabel("Обновить адреса")
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14).fill(color.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(color.opacity(0.18)))
+        .animation(.easeInOut(duration: 0.2), value: m.health)
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var m = Model.shared
+    @StateObject private var det = Flag()
+    var details: Bool { det.on }
+    let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 9).fill(brand).frame(width: 34, height: 34)
+                    .overlay(Image(systemName: "arrow.triangle.branch").font(.system(size: 16, weight: .bold)).foregroundStyle(.white))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Сайты без VPN").font(.system(.title3, design: .rounded).weight(.bold))
+                    Text("Эти сайты напрямую, остальное через VPN").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            StatusCard(m: m)
+
+            HStack(spacing: 8) {
+                Image(systemName: "plus.circle.fill").foregroundStyle(.secondary)
+                TextField("Сайт или ссылка, например boosty.to", text: $m.newSite)
+                    .textFieldStyle(.plain).onSubmit { m.add() }
+                if !m.newSite.isEmpty {
+                    Button("Добавить") { m.add() }.buttonStyle(.borderedProminent).controlSize(.small).disabled(m.busy)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+
+            ScrollView {
+                VStack(spacing: 2) {
+                    if m.sites.isEmpty {
+                        VStack(spacing: 6) {
+                            Image(systemName: "globe").font(.largeTitle).foregroundStyle(.tertiary)
+                            Text("Добавьте первый сайт").foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 30)
+                    }
+                    ForEach(m.sites) { SiteRow(site: $0, m: m) }
+                }
+            }
+            .frame(height: m.sites.isEmpty ? 120 : min(CGFloat(m.sites.count) * 46 + 4, 320))
+
+            if details {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Подсети мимо VPN").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(m.nets) { n in
+                                HStack(spacing: 6) {
+                                    Circle().fill(n.ok ? Color.green : Color.orange).frame(width: 6, height: 6)
+                                    Text(n.id).font(.system(.caption, design: .monospaced))
+                                }
+                            }
+                            if !m.log.isEmpty {
+                                Text(m.log).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
+                                    .textSelection(.enabled).padding(.top, 6)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 110)
+                    if m.installed {
+                        Button("Выключить и удалить службу") { m.uninstall() }.buttonStyle(.link).font(.caption)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
+            }
+
+            Divider()
+            HStack {
+                Toggle("Запускать при входе", isOn: Binding(
+                    get: { SMAppService.mainApp.status == .enabled },
+                    set: { on in
+                        if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+                        m.objectWillChange.send()
+                    })).toggleStyle(.switch).controlSize(.mini)
+                Spacer()
+                Button { withAnimation { det.on.toggle() } } label: { Image(systemName: details ? "info.circle.fill" : "info.circle") }
+                    .buttonStyle(.borderless).help("Подробности").accessibilityLabel("Подробности")
+                Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
+                    .buttonStyle(.borderless).help("Выйти").accessibilityLabel("Выйти")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 380)
+        .onAppear { m.load(); m.refresh() }
+        .onReceive(timer) { _ in if !m.busy { m.refresh() } }
+    }
+}
+
+// MARK: - Проверка сайта: открываем его во встроенном окне и записываем, куда он ходит.
+
+struct ProbeRow: Identifiable { let entry: String; let labels: [String]; let note: String; var checked: Bool; var id: String { entry } }
+
+final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowDelegate {
+    static var current: Probe?
+    let site: String
+    let webView: WKWebView
+    var window: NSWindow!
+    @Published var hosts = Set<String>()
+    @Published var ips = Set<String>()
+    @Published var phase = 0  // 0 — смотрим сайт, 1 — анализ, 2 — выбор
+    @Published var rows: [ProbeRow] = []
+    @Published var status = ""
+    private var baseline = Set<String>()
+    private var timer: Timer?
+
+    static let collector = """
+    (function(){
+      const seen = new Set();
+      function send(u){ try { const h = new URL(u, location.href).hostname;
+        if (h && !seen.has(h)) { seen.add(h); window.webkit.messageHandlers.hosts.postMessage(h); } } catch(e){} }
+      send(location.href);
+      try { new PerformanceObserver(l => l.getEntries().forEach(e => send(e.name))).observe({type:'resource', buffered:true}); } catch(e){}
+      setInterval(() => document.querySelectorAll('video,audio,source,iframe,img,script,link,embed').forEach(el => {
+        ['src','currentSrc','href'].forEach(k => { const v = el[k]; if (typeof v === 'string' && v.startsWith('http')) send(v); });
+      }), 1500);
+    })();
+    """
+
+    init(site: String, url: String) {
+        self.site = site
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()  // вход запоминается между проверками
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.preferences.isElementFullscreenEnabled = true
+        cfg.userContentController.addUserScript(WKUserScript(source: Probe.collector, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        super.init()
+        cfg.userContentController.add(self, name: "hosts")
+        baseline = Probe.webkitIPs()
+        let store = cfg.websiteDataStore.httpCookieStore
+        DispatchQueue.global().async {
+            let (browser, cookies) = Probe.browserCookies(for: site)
+            DispatchQueue.main.async {
+                let g = DispatchGroup()
+                for c in cookies { g.enter(); store.setCookie(c) { g.leave() } }
+                g.notify(queue: .main) {
+                    self.status = cookies.isEmpty ? "" : "Взял из \(browser) куки сайта: \(cookies.count)"
+                    if let u = URL(string: url) { self.webView.load(URLRequest(url: u)) }
+                }
+            }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollConnections() }
+    }
+
+    /// Куки сайта (и его поддоменов) из Zen или Firefox, чтобы не входить заново.
+    /// Читаем копию базы: браузер держит её открытой. Chrome и Safari шифруют куки, их не трогаем.
+    static let cookieBrowsers = [("Zen", "zen/Profiles"), ("Firefox", "Firefox/Profiles"),
+                                 ("LibreWolf", "librewolf/Profiles"), ("Floorp", "Floorp/Profiles"), ("Waterfox", "Waterfox/Profiles")]
+
+    static func browserCookies(for site: String) -> (String, [HTTPCookie]) {
+        let fm = FileManager.default
+        let support = home.appendingPathComponent("Library/Application Support")
+        var dbs: [(String, URL, Date)] = []
+        for (name, rel) in cookieBrowsers {
+            let dir = support.appendingPathComponent(rel)
+            for prof in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                let db = dir.appendingPathComponent(prof).appendingPathComponent("cookies.sqlite")
+                guard fm.fileExists(atPath: db.path) else { continue }
+                let wal = URL(fileURLWithPath: db.path + "-wal")
+                let date = [db, wal].compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }.max() ?? .distantPast
+                dbs.append((name, db, date))
+            }
+        }
+        // Самый свежий профиль, где у сайта есть куки.
+        for (name, db, _) in dbs.sorted(by: { $0.2 > $1.2 }) {
+            let c = cookies(from: db, site: site)
+            if !c.isEmpty { return (name, c) }
+        }
+        return ("", [])
+    }
+
+    static func cookies(from db: URL, site: String) -> [HTTPCookie] {
+        let fm = FileManager.default
+        let parts = site.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }.split(separator: ".")
+        let n = parts.count >= 3 && parts[parts.count - 2].count <= 3 && parts.last!.count == 2 ? 3 : 2
+        let base = parts.suffix(n).joined(separator: ".")
+        guard !base.isEmpty else { return [] }
+        let tmp = fm.temporaryDirectory.appendingPathComponent("browser-cookies-\(UUID().uuidString)")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        for suffix in ["", "-wal"] {
+            let src = db.path + suffix
+            if fm.fileExists(atPath: src) { try? fm.copyItem(atPath: src, toPath: tmp.path + "/c.sqlite" + suffix) }
+        }
+        let q = "select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies "
+            + "where originAttributes = '' and (host = '\(base)' or host like '%.\(base)')"
+        let (code, out) = sh("/usr/bin/sqlite3", ["-json", tmp.path + "/c.sqlite", q])
+        guard code == 0, let data = out.data(using: .utf8),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return rows.compactMap { r in
+            guard let name = r["name"] as? String, let value = r["value"] as? String, let host = r["host"] as? String else { return nil }
+            var exp = (r["expiry"] as? NSNumber)?.doubleValue ?? 0
+            if exp > 1e11 { exp /= 1000 }  // новые версии хранят миллисекунды
+            var props: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: host,
+                .path: r["path"] as? String ?? "/", .expires: Date(timeIntervalSince1970: exp)]
+            if (r["isSecure"] as? NSNumber)?.intValue == 1 { props[.secure] = "TRUE" }
+            if (r["isHttpOnly"] as? NSNumber)?.intValue == 1 { props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+            switch (r["sameSite"] as? NSNumber)?.intValue {
+            case 1: props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+            case 2: props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+            default: break
+            }
+            return exp > Date().timeIntervalSince1970 ? HTTPCookie(properties: props) : nil
+        }
+    }
+
+    static func open(site: String, url: String) {
+        current?.window?.close()
+        let p = Probe(site: site, url: url)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 780),
+                         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        w.title = "Проверка сайта \(site)"
+        w.isReleasedWhenClosed = false
+        w.contentView = NSHostingView(rootView: ProbeView(p: p))
+        w.delegate = p
+        w.center()
+        p.window = w
+        current = p
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        webView.stopLoading()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "hosts")
+        if Probe.current === self { Probe.current = nil }
+    }
+
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        if let h = message.body as? String, h.contains(".") { hosts.insert(h.lowercased()) }
+    }
+
+    /// Удалённые IPv4-адреса сетевого процесса WebKit: так видно и то, что плеер качает мимо JS (HLS).
+    static func webkitIPs() -> Set<String> {
+        let out = sh("/usr/sbin/lsof", ["-nP", "+c", "0", "-i4"]).1
+        var res = Set<String>()
+        for line in out.split(separator: "\n") where line.hasPrefix("com.apple.WebKit.Networking") {
+            guard let r = line.range(of: "->") else { continue }
+            let rest = line[r.upperBound...].split(separator: " ").first ?? ""
+            let parts = rest.split(separator: ":")
+            if parts.count == 2, parts[1] != "53" { res.insert(String(parts[0])) }
+        }
+        return res
+    }
+
+    func pollConnections() {
+        guard phase == 0 else { return }
+        DispatchQueue.global().async {
+            let now = Probe.webkitIPs().subtracting(self.baseline)
+            DispatchQueue.main.async { self.ips.formUnion(now) }
+        }
+    }
+
+    func analyze() {
+        phase = 1; status = "Ищу, кому принадлежат адреса…"
+        timer?.invalidate()
+        let items = Array(hosts) + Array(ips)
+        DispatchQueue.global().async {
+            let (code, out) = sh("/usr/bin/python3", [scriptURL.path, "--cache", cacheURL.path, "--site", self.site, "--suggest"] + items)
+            var rows: [ProbeRow] = []
+            if code == 0, let line = out.split(separator: "\n").last, let data = line.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                let existing = Set(Model.shared.sites.first { $0.name == self.site }?.extras ?? [])
+                rows = arr.compactMap { d in
+                    guard let e = d["entry"] as? String, !existing.contains(e) else { return nil }
+                    return ProbeRow(entry: e, labels: d["labels"] as? [String] ?? [], note: d["note"] as? String ?? "",
+                                    checked: d["checked"] as? Bool ?? false)
+                }
+            }
+            DispatchQueue.main.async {
+                self.rows = rows
+                self.status = code != 0 ? "Не получилось разобрать адреса: \(out.suffix(300))"
+                    : rows.isEmpty ? "Ничего нового: всё нужное уже в списке." : ""
+                self.phase = 2
+            }
+        }
+    }
+
+    func commit() {
+        Model.shared.addExtras(site, rows.filter { $0.checked }.map { $0.entry })
+        window.close()
+    }
+}
+
+struct WebViewBox: NSViewRepresentable {
+    let view: WKWebView
+    func makeNSView(context: Context) -> WKWebView { view }
+    func updateNSView(_ v: WKWebView, context: Context) {}
+}
+
+struct ProbeView: View {
+    @ObservedObject var p: Probe
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(p.phase == 2 ? "Что добавить к \(p.site)" : "Покажите, что грузит \(p.site)").font(.headline)
+                    Text(p.phase == 2 ? "Отмеченное пойдёт мимо VPN вместе с сайтом."
+                         : "Зайдите туда, где не работает без этого шага: включите видео, откройте плеер. Потом нажмите «Найти адреса».")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if p.phase == 0 {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        if !p.status.isEmpty { Text(p.status).font(.caption).foregroundStyle(.secondary) }
+                        Text("найдено адресов: \(p.hosts.count + p.ips.count)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Найти адреса") { p.analyze() }.buttonStyle(.borderedProminent).controlSize(.large)
+                } else if p.phase == 1 {
+                    ProgressView().controlSize(.small); Text(p.status).font(.callout)
+                } else {
+                    Button("Отмена") { p.window.close() }
+                    Button("Добавить отмеченное") { p.commit() }.buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(!p.rows.contains { $0.checked })
+                }
+            }.padding(14)
+            Divider()
+            if p.phase == 2 {
+                List {
+                    if !p.status.isEmpty { Text(p.status).foregroundStyle(.secondary) }
+                    ForEach($p.rows) { $r in
+                        Toggle(isOn: $r.checked) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.entry).font(.body.monospaced())
+                                Text(([r.note].filter { !$0.isEmpty } + [r.labels.prefix(4).joined(separator: ", ")
+                                     + (r.labels.count > 4 ? " и ещё \(r.labels.count - 4)" : "")]).joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.toggleStyle(.checkbox)
+                    }
+                }
+            } else {
+                WebViewBox(view: p.webView)
+            }
+        }
+        .frame(minWidth: 700, minHeight: 500)
+    }
+}
+
+/// Значок в строке меню: развилка, бледная, если служба выключена.
+struct MenuIcon: View {
+    @ObservedObject var m = Model.shared
+    var body: some View {
+        Image(systemName: "arrow.triangle.branch")
+            .symbolRenderingMode(.hierarchical)
+            .opacity(m.installed ? 1 : 0.5)
+    }
+}
+
+@main
+struct SitesApp: App {
+    // Для разработки: `open -a "Сайты без VPN" --args --window` показывает то же окно отдельно.
+    static var devWindow: NSWindow?
+    init() {
+        guard CommandLine.arguments.contains("--window") else { return }
+        DispatchQueue.main.async {
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.contentView = NSHostingView(rootView: ContentView())
+            w.title = "Сайты без VPN"; w.isReleasedWhenClosed = false; w.center()
+            SitesApp.devWindow = w
+            NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
+            // SITES_NO_VPN_SNAPSHOT=файл.png — сохранить снимок окна (для README).
+            if let out = ProcessInfo.processInfo.environment["SITES_NO_VPN_SNAPSHOT"] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    guard let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+                    v.cacheDisplay(in: v.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+    var body: some Scene {
+        MenuBarExtra {
+            ContentView()
+        } label: {
+            MenuIcon()
+        }
+        .menuBarExtraStyle(.window)
+
+    }
+}

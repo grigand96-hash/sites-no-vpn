@@ -87,6 +87,9 @@ final class Model: ObservableObject {
     @Published var installed = false
     @Published var error = ""
     @Published var python = true  // уточняется в refresh()
+    @Published var hideIcon = UserDefaults.standard.bool(forKey: "hideIcon") {
+        didSet { UserDefaults.standard.set(hideIcon, forKey: "hideIcon") }
+    }
 
     static let shared = Model()
     init() { load(); DispatchQueue.main.async { self.refresh() } }
@@ -418,6 +421,17 @@ struct ContentView: View {
             }
 
             Divider()
+            Toggle("Скрыть значок из строки меню", isOn: Binding(
+                get: { m.hideIcon },
+                set: { on in
+                    m.hideIcon = on
+                    // Вместе со значком исчезает и его окно: показываем обычное, чтобы приложение не «пропало».
+                    if on { MainWindow.show() }
+                })).toggleStyle(.switch).controlSize(.mini).font(.callout).foregroundStyle(.secondary)
+            if m.hideIcon {
+                Text("Чтобы снова открыть это окно, запустите «Сайты без VPN» из Finder или Spotlight.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Toggle("Запускать при входе", isOn: Binding(
                     get: { SMAppService.mainApp.status == .enabled },
@@ -891,10 +905,44 @@ struct MenuIcon: View {
     }
 }
 
+/// Обычное окно с тем же содержимым: нужно, когда значок в строке меню скрыт.
+enum MainWindow {
+    static var window: NSWindow?
+    static func show() {
+        if window == nil {
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.contentView = NSHostingView(rootView: ContentView())
+            w.title = "Сайты без VPN"; w.isReleasedWhenClosed = false; w.center()
+            w.collectionBehavior = .moveToActiveSpace
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true); window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ n: Notification) {
+        // При автозапуске окно не показываем, только когда приложение открыл человек.
+        let ev = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = ev?.eventID == AEEventID(kAEOpenApplication)
+            && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+        if Model.shared.hideIcon && !atLogin { DispatchQueue.main.async { MainWindow.show() } }
+    }
+
+    /// Повторный запуск уже работающего приложения (Finder, Spotlight).
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        MainWindow.show()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+}
+
 @main
 struct SitesApp: App {
     // Для разработки: `open -a "Сайты без VPN" --args --window` показывает то же окно отдельно.
-    static var devWindow: NSWindow?
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @ObservedObject var m = Model.shared
     init() {
         // Для разработки: `SitesNoVPN --cookies example.com` печатает, из какого браузера и сколько куки нашлось.
         if let i = CommandLine.arguments.firstIndex(of: "--cookies"), i + 1 < CommandLine.arguments.count {
@@ -904,11 +952,8 @@ struct SitesApp: App {
         }
         guard CommandLine.arguments.contains("--window") else { return }
         DispatchQueue.main.async {
-            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            w.contentView = NSHostingView(rootView: ContentView())
-            w.title = "Сайты без VPN"; w.isReleasedWhenClosed = false; w.center()
-            SitesApp.devWindow = w
-            NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
+            MainWindow.show()
+            guard let w = MainWindow.window else { return }
             // SITES_NO_VPN_SNAPSHOT=файл.png — сохранить снимок окна (для README).
             if let out = ProcessInfo.processInfo.environment["SITES_NO_VPN_SNAPSHOT"] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
@@ -921,7 +966,7 @@ struct SitesApp: App {
         }
     }
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: Binding(get: { !m.hideIcon }, set: { if m.hideIcon == $0 { m.hideIcon = !$0 } })) {
             ContentView()
         } label: {
             MenuIcon()

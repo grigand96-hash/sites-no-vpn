@@ -31,7 +31,18 @@ func hasPython() -> Bool { sh("/usr/bin/xcode-select", ["-p"]).0 == 0 }
 /// Как часто служба сама перепроверяет маршруты, в секундах. Настраивается в окне.
 let intervalChoices: [(Int, String)] = [(15, "15 секунд"), (60, "1 минута"), (300, "5 минут"), (900, "15 минут"), (3600, "1 час")]
 let intervalRange = 10...86400 // свой интервал: от 10 секунд до суток
-let intervalUnits: [(Int, String)] = [(1, "секунд"), (60, "минут"), (3600, "часов")]
+let intervalUnits: [(Int, (String, String, String))] = [(1, ("секунду", "секунды", "секунд")), (60, ("минуту", "минуты", "минут")), (3600, ("час", "часа", "часов"))]
+/// «4 часа», «90 секунд»: интервал словами, в форме для «раз в …».
+func intervalText(_ v: Int) -> String {
+    let u = intervalUnit(v), f = intervalUnits.first { $0.0 == u }!.1
+    return plural(v / u, f.0, f.1, f.2)
+}
+/// Интервал, с которым служба работает сейчас (из установленного plist); 0, если службы нет.
+func daemonInterval() -> Int {
+    guard let d = FileManager.default.contents(atPath: installedPlist),
+          let p = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any] else { return 0 }
+    return p["StartInterval"] as? Int ?? 0
+}
 func intervalUnit(_ v: Int) -> Int { v % 3600 == 0 ? 3600 : v % 60 == 0 ? 60 : 1 }
 func checkInterval() -> Int {
     let v = UserDefaults.standard.integer(forKey: "checkInterval")
@@ -110,6 +121,7 @@ final class Model: ObservableObject {
         customUnit = intervalUnit(v); customText = String(v / customUnit)
         if v != interval { interval = v }
     }
+    @Published var daemonEvery = 0
     /// Служба стоит, но с другими настройками (например, сменили интервал): нужно применить.
     var needsApply: Bool { !installed && FileManager.default.fileExists(atPath: installedPlist) }
     @Published var hideIcon = UserDefaults.standard.bool(forKey: "hideIcon") {
@@ -220,6 +232,7 @@ final class Model: ObservableObject {
         DispatchQueue.global(qos: .utility).async {
             let py = checkPython ? hasPython() : true
             let inst = self.daemonIsCurrent()
+            let every = daemonInterval()
             let text = (try? String(contentsOf: cidrsURL, encoding: .utf8)) ?? ""
             let direct = Model.directNets()
             let nets = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
@@ -229,6 +242,7 @@ final class Model: ObservableObject {
                 self.pythonChecked = true
                 if self.python != py { self.python = py }
                 if self.installed != inst { self.installed = inst }
+                if self.daemonEvery != every { self.daemonEvery = every }
                 if self.nets != nets { self.nets = nets }
                 // Служба сама проверяет маршруты раз в 5 минут и при смене сети. Если окно видит, что маршруты
                 // слетели (VPN переподключился), будим её сразу: она следит за изменением файла списка.
@@ -529,11 +543,26 @@ struct ContentView: View {
                                 .frame(width: 56).multilineTextAlignment(.trailing)
                                 .onSubmit { m.setCustomInterval() }.accessibilityLabel("Свой интервал")
                             Picker("", selection: $m.customUnit) {
-                                ForEach(intervalUnits, id: \.0) { Text($0.1).tag($0.0) }
+                                ForEach(intervalUnits, id: \.0) { u in
+                                    Text(String(plural(Int(m.customText.trimmingCharacters(in: .whitespaces)) ?? 5, u.1.0, u.1.1, u.1.2).drop { $0 != " " }.dropFirst())).tag(u.0)
+                                }
                             }.labelsHidden().controlSize(.small).fixedSize()
                             Button("Задать") { m.setCustomInterval() }.controlSize(.small)
                                 .disabled((Int(m.customText.trimmingCharacters(in: .whitespaces)) ?? 0) * m.customUnit == m.interval)
                             Text("от 10 секунд до суток").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    if m.daemonEvery > 0 && !m.busy {
+                        if m.daemonEvery == m.interval {
+                            Label("Служба проверяет раз в \(intervalText(m.interval)).", systemImage: "checkmark.circle.fill")
+                                .font(.caption).foregroundStyle(.green)
+                        } else {
+                            HStack(spacing: 8) {
+                                Label("Выбрано раз в \(intervalText(m.interval)), но служба пока проверяет раз в \(intervalText(m.daemonEvery)).", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                Button("Применить") { m.apply() }.controlSize(.small).buttonStyle(.borderedProminent)
+                                    .help("macOS спросит пароль администратора")
+                            }
                         }
                     }
                     Text("Если VPN переподключится, он заберёт сайты из списка себе, и до следующей проверки они будут открываться через VPN. Чем чаще проверка, тем быстрее они вернутся, но тем больше фоновой работы для мака. Когда вы меняете сеть, правите список или открываете это окно, проверка идёт сразу, без ожидания.")

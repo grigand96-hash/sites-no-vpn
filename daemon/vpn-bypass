@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """vpn-bypass: отправляет указанные подсети через обычный роутер (Wi-Fi/Ethernet), мимо VPN.
 
-Запускается от root службой launchd local.sites-no-vpn.bypass: при старте, каждые 15 секунд,
+Запускается от root службой launchd local.sites-no-vpn.bypass: при старте, каждые 5 минут,
 при смене сети и при изменении списка.
 
     vpn-bypass /путь/к/bypass-cidrs.txt [--check]
@@ -40,11 +40,27 @@ def physical_gateway():
     return None, None
 
 
-def route_of(host):
-    out = sh("/sbin/route", "-n", "get", host)
-    gw = re.search(r"gateway:\s*(\S+)", out)
-    iface = re.search(r"interface:\s*(\S+)", out)
-    return (gw.group(1) if gw else None), (iface.group(1) if iface else None)
+def routes():
+    """Таблица маршрутов одним вызовом netstat: сети -> (шлюз, интерфейс) и адреса через VPN (флаг W)."""
+    nets, cloned = {}, []
+    for line in sh("/usr/sbin/netstat", "-rn", "-f", "inet").splitlines():
+        p = line.split()
+        if len(p) < 4 or not p[0][:1].isdigit():
+            continue
+        dest, _, mask = p[0].partition("/")
+        octs = dest.split(".")
+        if "W" in p[2] and p[3].startswith("utun"):
+            cloned.append(p[0])
+        if not mask:
+            if len(octs) == 4:
+                continue  # отдельный адрес
+            mask = str(len(octs) * 8)  # без маски netstat пишет классовую сеть
+        octs += ["0"] * (4 - len(octs))
+        try:
+            nets[ip.ip_network(".".join(octs) + "/" + mask, strict=False)] = (p[1], p[3])
+        except ValueError:
+            pass
+    return nets, cloned
 
 
 def read_nets(path):
@@ -78,24 +94,21 @@ def main():
             run("/sbin/route", "-n", "delete", "-net", str(n))
 
     if gw:
+        table, cloned = routes()
         for n in want:
-            host = str(n.network_address + 1)
-            cur_gw, cur_if = route_of(host)
-            if (cur_gw, cur_if) != (gw, iface):
+            if table.get(n) != (gw, iface):
                 run("/sbin/route", "-n", "delete", "-net", str(n))
                 run("/sbin/route", "-n", "add", "-net", str(n), gw)
 
         # Убираем закэшированные маршруты к отдельным адресам через VPN внутри наших подсетей:
         # они точнее подсети и иначе перехватывают трафик.
-        for line in sh("/usr/sbin/netstat", "-rn", "-f", "inet").splitlines():
-            p = line.split()
-            if len(p) >= 4 and "W" in p[2] and p[3].startswith("utun"):
-                try:
-                    a = ip.ip_address(p[0])
-                except ValueError:
-                    continue
-                if any(a in n for n in want):
-                    run("/sbin/route", "-n", "delete", p[0])
+        for dest in cloned:
+            try:
+                a = ip.ip_address(dest)
+            except ValueError:
+                continue
+            if any(a in n for n in want):
+                run("/sbin/route", "-n", "delete", dest)
 
     if not DRY:
         with open(STATE, "w") as f:

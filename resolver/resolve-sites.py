@@ -67,7 +67,7 @@ def bgp_prefixes(ips):
     for line in data.decode(errors="ignore").splitlines():
         parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 7 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", parts[1]):
-            res[parts[1]] = (parts[2], parts[6])
+            res[parts[1]] = (parts[2], parts[6], int(parts[0]) if parts[0].isdigit() else 0)
     return res
 
 
@@ -76,11 +76,16 @@ AS_CACHE = Path.home() / "Library/Caches/sites-no-vpn-as.json"
 BIG_AS = {13335, 15169, 16509, 14618, 8075, 20940, 16625, 54113, 32934, 24940, 16276, 14061,
           13238, 208722, 200350, 47764, 714, 6185, 2906, 396982, 19551, 209242, 8987, 22822,
           210756, 199524, 49505, 9123, 57724, 59796, 200449, 12389, 8359, 3216, 31133, 29182}
+MAX_BIG_PREFIX = 22  # у крупных облаков подсеть шире /22 целиком не берём
 MAX_AS_SIZE = 1 << 16  # AS не больше /16 в сумме считаем «своей сетью сайта»
 COMMON = re.compile(r"(^|\.)(google|gstatic|googleapis|googlevideo|doubleclick|googletagmanager|"
                     r"google-analytics|googlesyndication|yandex|yastatic|ya\.ru|facebook|fbcdn|"
                     r"cloudflareinsights|cloudflare|jsdelivr|cdnjs|unpkg|apple|icloud|mozilla|"
                     r"sentry|hotjar|vk\.com|mail\.ru|tiktok)\.", re.I)
+# Реклама и счётчики: сайту для работы не нужны, а сидят в больших чужих сетях.
+ADS = re.compile(r"(^|[.-])(ads?|adservice|adserver|rtb|track(ing|er)?|pixel|counter|metri[ck]a?|analytics|"
+                 r"telemetry|criteo|adfox|adriver|artfut|otm-r|mytarget|tns-counter|top-fwz1|admitad|"
+                 r"taboola|outbrain|amplitude|mixpanel|segment)([.-])", re.I)
 
 
 def whois_query(host, query):
@@ -188,7 +193,8 @@ def suggest(site, items, protected):
         if not ips or base_domain(h) == sb and h == site:
             continue
         own = base_domain(h) == sb
-        common = bool(COMMON.search(h + "."))
+        ad = not own and bool(ADS.search(h + "."))
+        common = ad or bool(COMMON.search(h + "."))
         asns = {info[a][0] for a in ips if a in info}
         small = [a for a in asns if as_ok(a)]
         if small and not common and not own:
@@ -196,7 +202,7 @@ def suggest(site, items, protected):
                 name = next(v[2] for v in info.values() if v[0] == a)
                 put(f"AS{a}", h, True, f"вся сеть {name}")
         else:
-            put(h, h, own or not common, "общий сервис" if common else "")
+            put(h, h, own or not common, "реклама или счётчик" if ad else "общий сервис" if common else "")
     for a in sorted(raw_ips - known_ips):
         if a not in all_ips or a not in info:
             continue
@@ -212,11 +218,12 @@ def suggest(site, items, protected):
 
 
 def load_sites(path):
+    """Строки списка: (значение, найдено_проверкой). Найденные проверкой помечены «# ← сайт»."""
     items = []
     for raw in path.read_text().splitlines():
         line = raw.split("#", 1)[0].strip()
         if line:
-            items.append(line)
+            items.append((line, "←" in raw))
     return items
 
 
@@ -245,7 +252,8 @@ def main():
         return suggest(args.site or "", args.suggest, protected)
 
     excludes = []
-    for item in load_sites(Path(args.sites)):
+    domains = []
+    for item, extra in load_sites(Path(args.sites)):
         if m := re.fullmatch(r"(?i)AS(\d+)", item):
             pf = as_prefixes(int(m.group(1)))
             excludes += [ip.ip_network(p) for p in pf]
@@ -254,19 +262,30 @@ def main():
         try:
             excludes.append(ip.ip_network(item, strict=False))
             print(f"{item}: подсеть вручную")
-            continue
         except ValueError:
-            pass
-        ips = resolve(item)
+            domains.append((item, extra))
+
+    # Все DNS-запросы разом. Поддомены (www, api, cdn…) угадываем только для самих сайтов:
+    # адреса, найденные проверкой, уже точные.
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = [(d, sub + d, srv) for d, extra in domains for sub in ([""] if extra else SUBDOMAINS) for srv in RESOLVERS]
+    found = {d: set() for d, _ in domains}
+    with ThreadPoolExecutor(32) as ex:
+        for (d, _, _), res in zip(jobs, ex.map(lambda j: dig(j[1], j[2]), jobs)):
+            found[d] |= res
+    info = bgp_prefixes(set().union(*found.values())) if found else {}
+    for item, _ in domains:
+        ips = found[item]
         if not ips:
             print(f"{item}: не удалось найти адреса, пропускаю", file=sys.stderr)
             continue
-        info = bgp_prefixes(ips)
         nets = set()
         for a in ips:
-            pfx, owner = info.get(a, (None, "?"))
+            pfx, owner, asn = info.get(a, (None, "?", 0))
             net = ip.ip_network(pfx, strict=False) if pfx and pfx != "NA" else None
-            if net is None or net.prefixlen < MAX_PREFIX:
+            # У крупных облаков и CDN в одной подсети живут тысячи чужих сайтов: берём только /24 вокруг адреса.
+            limit = MAX_BIG_PREFIX if asn in BIG_AS else MAX_PREFIX
+            if net is None or net.prefixlen < limit:
                 net = ip.ip_network(f"{a}/24", strict=False)
             nets.add((net, owner))
         for net, owner in sorted(nets):

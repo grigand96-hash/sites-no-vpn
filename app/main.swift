@@ -28,6 +28,13 @@ let installedPlist = "/Library/LaunchDaemons/\(daemonLabel).plist"
 /// python3, dig и whois есть в macOS, но python3 работает только с Command Line Tools.
 func hasPython() -> Bool { sh("/usr/bin/xcode-select", ["-p"]).0 == 0 }
 
+/// Как часто служба сама перепроверяет маршруты, в секундах. Настраивается в окне.
+let intervalChoices: [(Int, String)] = [(15, "15 секунд"), (60, "1 минута"), (300, "5 минут"), (900, "15 минут"), (3600, "1 час")]
+func checkInterval() -> Int {
+    let v = UserDefaults.standard.integer(forKey: "checkInterval")
+    return intervalChoices.contains { $0.0 == v } ? v : 300
+}
+
 /// Описание службы launchd: следит за списком подсетей этого пользователя.
 func daemonPlist() -> String {
     let list = cidrsURL.path.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
@@ -40,7 +47,7 @@ func daemonPlist() -> String {
       <key>ProgramArguments</key>
       <array><string>\(installedDaemon)</string><string>\(list)</string></array>
       <key>RunAtLoad</key><true/>
-      <key>StartInterval</key><integer>15</integer>
+      <key>StartInterval</key><integer>\(checkInterval())</integer>
       <key>WatchPaths</key>
       <array>
         <string>\(list)</string>
@@ -72,7 +79,7 @@ func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
     return "\(n) \(w)"
 }
 
-struct NetStatus: Identifiable { let id: String; let ok: Bool }
+struct NetStatus: Identifiable, Equatable { let id: String; let ok: Bool }
 
 /// Сайт и привязанные к нему дополнительные адреса (плеер, видео, статика).
 struct Site: Identifiable, Equatable { var name: String; var extras: [String] = []; var id: String { name } }
@@ -87,6 +94,11 @@ final class Model: ObservableObject {
     @Published var installed = false
     @Published var error = ""
     @Published var python = true  // уточняется в refresh()
+    @Published var interval = checkInterval() {
+        didSet { UserDefaults.standard.set(interval, forKey: "checkInterval"); refresh() }
+    }
+    /// Служба стоит, но с другими настройками (например, сменили интервал): нужно применить.
+    var needsApply: Bool { !installed && FileManager.default.fileExists(atPath: installedPlist) }
     @Published var hideIcon = UserDefaults.standard.bool(forKey: "hideIcon") {
         didSet { UserDefaults.standard.set(hideIcon, forKey: "hideIcon") }
     }
@@ -153,19 +165,65 @@ final class Model: ObservableObject {
     func remove(_ s: String) { sites.removeAll { $0.name == s }; save(); apply() }
 
     /// Есть ли маршрут подсети через физический интерфейс (en*), а не через VPN (utun*).
+    private var refreshing = false
+    private var lastRefresh = Date.distantPast
+    private var lastNudge = Date.distantPast
+
+    /// Статус нужен только глазам: обновляем его, лишь когда окно открыто, раз в 30 секунд
+    /// (чаще — пока маршруты ещё применяются). Маршруты держит служба, от этого они не зависят.
+    func tick() {
+        guard !busy else { return }
+        let open = NSApp.windows.contains { $0.isVisible && !$0.className.contains("StatusBar") }
+        guard open else { return }
+        let every: TimeInterval = health == .waiting ? 3 : 30
+        if Date().timeIntervalSince(lastRefresh) >= every { refresh() }
+    }
+
+    private var pythonChecked = false
+
+    /// Маршруты подсетей через физический интерфейс (en*): "146.255.208.0/20" и т. п.
+    /// Один вызов netstat вместо отдельного процесса на каждую подсеть.
+    static func directNets() -> Set<String> {
+        var res = Set<String>()
+        for line in sh("/usr/sbin/netstat", ["-rn", "-f", "inet"]).1.split(separator: "\n") {
+            let p = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard p.count >= 4, p[3].hasPrefix("en"), p[0].first?.isNumber == true else { continue }
+            let dm = p[0].split(separator: "/")
+            var oct = dm[0].split(separator: ".").map(String.init)
+            let given = oct.count
+            while oct.count < 4 { oct.append("0") }
+            let mask = dm.count > 1 ? String(dm[1]) : String(given * 8)  // без маски netstat пишет классовую сеть
+            res.insert(oct.joined(separator: ".") + "/" + mask)
+        }
+        return res
+    }
+
+    /// Состояние службы и маршрутов. Считается в фоне: главный поток (окно) не ждёт.
     func refresh() {
-        python = hasPython()
-        installed = daemonIsCurrent()
-        let text = (try? String(contentsOf: cidrsURL, encoding: .utf8)) ?? ""
-        nets = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }.map { cidr in
-            let base = cidr.split(separator: "/").first.map(String.init) ?? cidr
-            var parts = base.split(separator: ".").compactMap { Int($0) }
-            if parts.count == 4 { parts[3] += 1 }
-            let host = parts.map(String.init).joined(separator: ".")
-            let out = sh("/sbin/route", ["-n", "get", host]).1
-            let iface = out.components(separatedBy: "\n").first { $0.contains("interface:") }?
-                .components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? ""
-            return NetStatus(id: cidr, ok: iface.hasPrefix("en"))
+        guard !refreshing else { return }
+        refreshing = true
+        lastRefresh = Date()
+        let checkPython = !pythonChecked || !python
+        DispatchQueue.global(qos: .utility).async {
+            let py = checkPython ? hasPython() : true
+            let inst = self.daemonIsCurrent()
+            let text = (try? String(contentsOf: cidrsURL, encoding: .utf8)) ?? ""
+            let direct = Model.directNets()
+            let nets = text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+                .map { NetStatus(id: $0, ok: direct.contains($0)) }
+            DispatchQueue.main.async {
+                self.refreshing = false
+                self.pythonChecked = true
+                if self.python != py { self.python = py }
+                if self.installed != inst { self.installed = inst }
+                if self.nets != nets { self.nets = nets }
+                // Служба сама проверяет маршруты раз в 5 минут и при смене сети. Если окно видит, что маршруты
+                // слетели (VPN переподключился), будим её сразу: она следит за изменением файла списка.
+                if inst, nets.contains(where: { !$0.ok }), Date().timeIntervalSince(self.lastNudge) > 10 {
+                    self.lastNudge = Date()
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cidrsURL.path)
+                }
+            }
         }
     }
 
@@ -304,7 +362,10 @@ struct StatusCard: View {
         switch m.health {
         case .needTools: return ("wrench.and.screwdriver.fill", .orange, "Нужны Command Line Tools", "В них python3, без него приложение не найдёт адреса.")
         case .busy: return ("hourglass", .blue, "Применяю…", "Ищу адреса и обновляю маршруты.")
-        case .notInstalled: return ("bolt.slash.fill", .orange, "Выключено", "Нажмите «Включить», macOS спросит пароль один раз.")
+        case .notInstalled:
+            return m.needsApply
+                ? ("arrow.triangle.2.circlepath", .orange, "Нужно применить", "Настройки службы изменились. Пока она работает по-старому. macOS спросит пароль.")
+                : ("bolt.slash.fill", .orange, "Выключено", "Нажмите «Включить», macOS спросит пароль один раз.")
         case .empty: return ("tray", .secondary, "Список пуст", "Весь трафик идёт через VPN.")
         case .ok: return ("checkmark.shield.fill", .green, "Работает", "\(plural(m.sites.count, "сайт открывается", "сайта открываются", "сайтов открываются")) мимо VPN.")
         case .waiting: return ("clock.fill", .orange, "Почти готово", "Часть подсетей ещё идёт через VPN, пара секунд.")
@@ -328,7 +389,7 @@ struct StatusCard: View {
             case .needTools:
                 Button("Установить") { _ = sh("/usr/bin/xcode-select", ["--install"]) }.buttonStyle(.borderedProminent)
             case .notInstalled:
-                Button("Включить") { m.apply() }.buttonStyle(.borderedProminent).tint(.green)
+                Button(m.needsApply ? "Применить" : "Включить") { m.apply() }.buttonStyle(.borderedProminent).tint(.green)
             case .busy: EmptyView()
             default:
                 Button { m.apply() } label: { Image(systemName: "arrow.clockwise") }
@@ -342,11 +403,52 @@ struct StatusCard: View {
     }
 }
 
+/// Полоска «есть новая версия» под статусом. Пока обновления нет, её не видно.
+struct UpdateBanner: View {
+    @ObservedObject var u: Updater
+    var body: some View {
+        if !u.latest.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Есть версия \(u.latest)").font(.callout.weight(.medium))
+                    Text(u.state.isEmpty ? "У вас \(u.current). Приложение перезапустится само." : u.state)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                if u.working { ProgressView().controlSize(.small) }
+                else { Button("Обновить") { u.install() }.buttonStyle(.borderedProminent).controlSize(.small) }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.blue.opacity(0.08)))
+        }
+    }
+}
+
+/// Версия и настройки обновлений в панели «i».
+struct UpdateSettings: View {
+    @ObservedObject var u: Updater
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Версия \(u.current)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if u.working { ProgressView().controlSize(.mini) }
+                Button("Проверить обновления") { u.check(quiet: false) }.buttonStyle(.link).font(.caption).disabled(u.working)
+            }
+            if u.latest.isEmpty && !u.state.isEmpty { Text(u.state).font(.caption).foregroundStyle(.secondary) }
+            Toggle("Обновлять автоматически", isOn: $u.auto).toggleStyle(.switch).controlSize(.mini).font(.caption)
+            Text("Раз в сутки приложение смотрит последний релиз на GitHub. Если автообновление выключено, оно только покажет кнопку «Обновить».")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var m = Model.shared
     @StateObject private var det = Flag()
     var details: Bool { det.on }
-    let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -360,6 +462,7 @@ struct ContentView: View {
             }
 
             StatusCard(m: m)
+            UpdateBanner(u: Updater.shared)
 
             HStack(spacing: 8) {
                 Image(systemName: "plus.circle.fill").foregroundStyle(.secondary)
@@ -387,6 +490,17 @@ struct ContentView: View {
 
             if details {
                 VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Проверять маршруты раз в").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Picker("", selection: $m.interval) {
+                            ForEach(intervalChoices, id: \.0) { Text($0.1).tag($0.0) }
+                        }.labelsHidden().controlSize(.small).fixedSize()
+                    }
+                    Text("Если VPN переподключится, он заберёт сайты из списка себе, и до следующей проверки они будут открываться через VPN. Чем чаще проверка, тем быстрее они вернутся, но тем больше фоновой работы для мака. Когда вы меняете сеть, правите список или открываете это окно, проверка идёт сразу, без ожидания.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Divider().padding(.vertical, 4)
+                    UpdateSettings(u: Updater.shared)
+                    Divider().padding(.vertical, 4)
                     Text("Подсети мимо VPN").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 2) {
@@ -401,7 +515,7 @@ struct ContentView: View {
                                     .textSelection(.enabled).padding(.top, 6)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(height: 110)
+                    }.frame(height: 80)
                     HStack(spacing: 4) {
                         Image(systemName: BrowserCookies.safariReadable ? "checkmark.circle.fill" : "safari")
                             .foregroundStyle(BrowserCookies.safariReadable ? .green : .secondary)
@@ -450,7 +564,7 @@ struct ContentView: View {
         .padding(16)
         .frame(width: 380)
         .onAppear { m.load(); m.refresh() }
-        .onReceive(timer) { _ in if !m.busy { m.refresh() } }
+        .onReceive(timer) { _ in m.tick() }
     }
 }
 
@@ -905,6 +1019,104 @@ struct MenuIcon: View {
     }
 }
 
+// MARK: - Обновления: последний релиз на GitHub.
+
+let updateRepo = "grigand96-hash/sites-no-vpn"
+
+final class Updater: ObservableObject {
+    static let shared = Updater()
+    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    @Published var latest = ""          // версия последнего релиза, если она новее текущей
+    @Published var state = ""           // что сейчас происходит или чем кончилось
+    @Published var working = false
+    @Published var auto = UserDefaults.standard.bool(forKey: "autoUpdate") {
+        didSet { UserDefaults.standard.set(auto, forKey: "autoUpdate") }
+    }
+    private var asset: URL?
+    private var timer: Timer?
+
+    static func newer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    /// Проверка при запуске и раз в сутки.
+    func start() {
+        check(quiet: true)
+        timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.check(quiet: true) }
+    }
+
+    func check(quiet: Bool) {
+        guard !working else { return }
+        working = true
+        if !quiet { state = "Проверяю…" }
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(updateRepo)/releases/latest")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 20
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            var found = "", url: URL?, msg = ""
+            if let data, (resp as? HTTPURLResponse)?.statusCode == 200,
+               let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tag = j["tag_name"] as? String {
+                let v = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                let zip = (j["assets"] as? [[String: Any]] ?? []).first {
+                    ($0["name"] as? String ?? "").hasPrefix("SitesNoVPN-") && ($0["name"] as? String ?? "").hasSuffix(".zip")
+                }
+                if Updater.newer(v, than: self.current), let u = (zip?["browser_download_url"] as? String).flatMap(URL.init) {
+                    found = v; url = u
+                } else {
+                    msg = "У вас последняя версия."
+                }
+            } else {
+                msg = "Не удалось проверить обновления: " + (err?.localizedDescription ?? "GitHub не ответил.")
+            }
+            DispatchQueue.main.async {
+                self.working = false
+                self.latest = found; self.asset = url
+                if !quiet || !found.isEmpty { self.state = found.isEmpty ? msg : "" }
+                if !found.isEmpty && self.auto { self.install() }
+            }
+        }.resume()
+    }
+
+    /// Скачивает архив релиза, проверяет, что внутри это же приложение нужной версии с целой подписью,
+    /// подменяет им текущее и перезапускается.
+    func install() {
+        guard let asset, !working, !latest.isEmpty else { return }
+        let want = latest
+        working = true; state = "Скачиваю \(want)…"
+        URLSession.shared.downloadTask(with: asset) { file, resp, err in
+            let fail: (String) -> Void = { m in DispatchQueue.main.async { self.working = false; self.state = "Не удалось обновить: " + m } }
+            guard let file, (resp as? HTTPURLResponse)?.statusCode == 200 else { return fail(err?.localizedDescription ?? "архив не скачался.") }
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory.appendingPathComponent("sites-no-vpn-update-\(UUID().uuidString)")
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard sh("/usr/bin/ditto", ["-x", "-k", file.path, dir.path]).0 == 0,
+                  let name = (try? fm.contentsOfDirectory(atPath: dir.path))?.first(where: { $0.hasSuffix(".app") }) else { return fail("архив не распаковался.") }
+            let new = dir.appendingPathComponent(name)
+            let info = NSDictionary(contentsOf: new.appendingPathComponent("Contents/Info.plist"))
+            guard info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+                  info?["CFBundleShortVersionString"] as? String == want else { return fail("в архиве другое приложение или версия.") }
+            guard sh("/usr/bin/codesign", ["--verify", "--deep", "--strict", new.path]).0 == 0 else { return fail("подпись приложения повреждена.") }
+            let here = Bundle.main.bundleURL
+            do { _ = try fm.replaceItemAt(here, withItemAt: new) } catch { return fail("нет прав заменить приложение в «\(here.deletingLastPathComponent().lastPathComponent)».") }
+            try? fm.removeItem(at: dir)
+            DispatchQueue.main.async {
+                self.state = "Перезапускаюсь…"
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", here.path]
+                try? p.run()
+                NSApp.terminate(nil)
+            }
+        }.resume()
+    }
+}
+
 /// Обычное окно с тем же содержимым: нужно, когда значок в строке меню скрыт.
 enum MainWindow {
     static var window: NSWindow?
@@ -922,6 +1134,7 @@ enum MainWindow {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
+        Updater.shared.start()
         // При автозапуске окно не показываем, только когда приложение открыл человек.
         let ev = NSAppleEventManager.shared().currentAppleEvent
         let atLogin = ev?.eventID == AEEventID(kAEOpenApplication)

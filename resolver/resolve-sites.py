@@ -274,10 +274,29 @@ def main():
         for (d, _, _), res in zip(jobs, ex.map(lambda j: dig(j[1], j[2]), jobs)):
             found[d] |= res
     info = bgp_prefixes(set().union(*found.values())) if found else {}
+    # Прошлые подсети каждого домена: если DNS сейчас молчит (нет сети, сбой),
+    # оставляем их, иначе служба сняла бы рабочие маршруты.
+    lastp = Path(args.cidrs_out).with_name("resolved.json") if args.cidrs_out else None
+    try:
+        last = json.loads(lastp.read_text()) if lastp and lastp.exists() else {}
+    except (OSError, ValueError):
+        last = {}
+    keep = {}
     for item, _ in domains:
         ips = found[item]
         if not ips:
-            print(f"{item}: не удалось найти адреса, пропускаю", file=sys.stderr)
+            old = []
+            for n in last.get(item, []):
+                try:
+                    old.append(ip.ip_network(n))
+                except ValueError:
+                    pass
+            if old:
+                excludes += old
+                keep[item] = [str(n) for n in old]
+                print(f"{item}: не удалось найти адреса, оставляю прежние ({len(old)})", file=sys.stderr)
+            else:
+                print(f"{item}: не удалось найти адреса, пропускаю", file=sys.stderr)
             continue
         nets = set()
         for a in ips:
@@ -290,6 +309,7 @@ def main():
             nets.add((net, owner))
         for net, owner in sorted(nets):
             excludes.append(net)
+        keep[item] = sorted(str(n) for n, _ in nets)
         print(f"{item}: адреса {', '.join(sorted(ips))} -> "
               + ", ".join(f"{n} ({o})" for n, o in sorted(nets)))
 
@@ -306,6 +326,7 @@ def main():
         tmp = outp.with_suffix(".tmp")
         tmp.write_text("".join(n + "\n" for n in nets))
         tmp.replace(outp)
+        lastp.write_text(json.dumps(keep, ensure_ascii=False))
         print(f"\nГотово: подсетей мимо VPN: {len(nets)}")
         return
 

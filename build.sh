@@ -5,7 +5,7 @@
 #   ./build.sh --zip      — собрать и упаковать в dist/ для релиза
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-1.3.1}"
 APP="Сайты без VPN.app"
 OUT="build/$APP"
 MIN_OS=14.0

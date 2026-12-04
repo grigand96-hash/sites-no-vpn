@@ -30,9 +30,12 @@ func hasPython() -> Bool { sh("/usr/bin/xcode-select", ["-p"]).0 == 0 }
 
 /// Как часто служба сама перепроверяет маршруты, в секундах. Настраивается в окне.
 let intervalChoices: [(Int, String)] = [(15, "15 секунд"), (60, "1 минута"), (300, "5 минут"), (900, "15 минут"), (3600, "1 час")]
+let intervalRange = 10...86400 // свой интервал: от 10 секунд до суток
+let intervalUnits: [(Int, String)] = [(1, "секунд"), (60, "минут"), (3600, "часов")]
+func intervalUnit(_ v: Int) -> Int { v % 3600 == 0 ? 3600 : v % 60 == 0 ? 60 : 1 }
 func checkInterval() -> Int {
     let v = UserDefaults.standard.integer(forKey: "checkInterval")
-    return intervalChoices.contains { $0.0 == v } ? v : 300
+    return intervalRange.contains(v) ? v : 300
 }
 
 /// Описание службы launchd: следит за списком подсетей этого пользователя.
@@ -96,6 +99,16 @@ final class Model: ObservableObject {
     @Published var python = true  // уточняется в refresh()
     @Published var interval = checkInterval() {
         didSet { UserDefaults.standard.set(interval, forKey: "checkInterval"); refresh() }
+    }
+    @Published var customInterval = !intervalChoices.contains { $0.0 == checkInterval() }
+    @Published var customText = String(checkInterval() / intervalUnit(checkInterval()))
+    @Published var customUnit = intervalUnit(checkInterval())
+    /// Свой интервал из поля: число и единица, в допустимых пределах.
+    func setCustomInterval() {
+        let n = Int(customText.trimmingCharacters(in: .whitespaces)) ?? 0
+        let v = min(max(n * customUnit, intervalRange.lowerBound), intervalRange.upperBound)
+        customUnit = intervalUnit(v); customText = String(v / customUnit)
+        if v != interval { interval = v }
     }
     /// Служба стоит, но с другими настройками (например, сменили интервал): нужно применить.
     var needsApply: Bool { !installed && FileManager.default.fileExists(atPath: installedPlist) }
@@ -279,6 +292,7 @@ final class Model: ObservableObject {
                 self.log = out
                 self.busy = false
                 if code != 0 { self.error = "Не удалось найти адреса, см. подробности." }
+                else if out.contains("оставляю прежние") { self.error = "Часть адресов найти не удалось (возможно, нет сети). Оставил прежние." }
                 self.refresh()
                 done?()
             }
@@ -329,25 +343,34 @@ struct SiteRow: View {
     let site: Site
     @ObservedObject var m: Model
     @StateObject private var hv = Flag()
+    @StateObject private var ask = Flag()
     var hover: Bool { hv.on }
     var body: some View {
         HStack(spacing: 10) {
             SiteIcon(name: site.name)
             VStack(alignment: .leading, spacing: 1) {
                 Text(site.name).font(.system(.body, design: .rounded).weight(.medium))
-                Text(site.extras.isEmpty ? "только сам сайт" : "+ \(plural(site.extras.count, "адрес", "адреса", "адресов")): плеер, видео и т. п.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(ask.on ? (site.extras.isEmpty ? "Убрать сайт из списка?" : "Убрать сайт и \(plural(site.extras.count, "найденный адрес", "найденных адреса", "найденных адресов"))?")
+                     : site.extras.isEmpty ? "только сам сайт" : "+ \(plural(site.extras.count, "адрес", "адреса", "адресов")): плеер, видео и т. п.")
+                    .font(.caption).foregroundStyle(ask.on ? .primary : .secondary)
                     .help(site.extras.joined(separator: "\n"))
             }
             Spacer()
             Group {
                 Button { Probe.open(site: site.name, url: "https://\(site.name)") } label: { Image(systemName: "sparkle.magnifyingglass") }
                     .help("Проверить сайт и найти, что ещё он грузит").accessibilityLabel("Проверить \(site.name)")
-                Button { m.remove(site.name) } label: { Image(systemName: "trash") }
+                Button { ask.on = true } label: { Image(systemName: "trash") }
                     .help("Убрать вместе с доп. адресами").accessibilityLabel("Убрать \(site.name)")
             }
             .buttonStyle(.borderless).foregroundStyle(.secondary).disabled(m.busy)
             .opacity(hover ? 1 : 0.35)
+            .opacity(ask.on ? 0 : 1).frame(width: ask.on ? 0 : nil).clipped().accessibilityHidden(ask.on)
+            if ask.on {
+                Button("Отмена") { ask.on = false }.controlSize(.small).keyboardShortcut(.cancelAction)
+                Button("Убрать", role: .destructive) { ask.on = false; m.remove(site.name) }
+                    .buttonStyle(.borderedProminent).tint(.red).controlSize(.small).disabled(m.busy)
+                    .accessibilityLabel("Убрать \(site.name) насовсем")
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 10).fill(hover ? Color.primary.opacity(0.06) : .clear))
@@ -492,9 +515,26 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("Проверять маршруты раз в").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Picker("", selection: $m.interval) {
+                        Picker("", selection: Binding(
+                            get: { m.customInterval ? 0 : m.interval },
+                            set: { if $0 == 0 { m.customInterval = true } else { m.customInterval = false; m.interval = $0 } })) {
                             ForEach(intervalChoices, id: \.0) { Text($0.1).tag($0.0) }
+                            Divider()
+                            Text("Свой…").tag(0)
                         }.labelsHidden().controlSize(.small).fixedSize()
+                    }
+                    if m.customInterval {
+                        HStack(spacing: 6) {
+                            TextField("5", text: $m.customText).textFieldStyle(.roundedBorder).controlSize(.small)
+                                .frame(width: 56).multilineTextAlignment(.trailing)
+                                .onSubmit { m.setCustomInterval() }.accessibilityLabel("Свой интервал")
+                            Picker("", selection: $m.customUnit) {
+                                ForEach(intervalUnits, id: \.0) { Text($0.1).tag($0.0) }
+                            }.labelsHidden().controlSize(.small).fixedSize()
+                            Button("Задать") { m.setCustomInterval() }.controlSize(.small)
+                                .disabled((Int(m.customText.trimmingCharacters(in: .whitespaces)) ?? 0) * m.customUnit == m.interval)
+                            Text("от 10 секунд до суток").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                     Text("Если VPN переподключится, он заберёт сайты из списка себе, и до следующей проверки они будут открываться через VPN. Чем чаще проверка, тем быстрее они вернутся, но тем больше фоновой работы для мака. Когда вы меняете сеть, правите список или открываете это окно, проверка идёт сразу, без ожидания.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -506,9 +546,14 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(m.nets) { n in
                                 HStack(spacing: 6) {
-                                    Circle().fill(n.ok ? Color.green : Color.orange).frame(width: 6, height: 6)
+                                    Image(systemName: n.ok ? "checkmark.circle.fill" : "clock.fill")
+                                        .font(.system(size: 9)).foregroundStyle(n.ok ? Color.green : Color.orange)
+                                        .accessibilityHidden(true)
                                     Text(n.id).font(.system(.caption, design: .monospaced))
+                                    if !n.ok { Text("пока через VPN").font(.caption2).foregroundStyle(.orange) }
                                 }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(n.id): \(n.ok ? "напрямую" : "пока через VPN")")
                             }
                             if !m.log.isEmpty {
                                 Text(m.log).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)

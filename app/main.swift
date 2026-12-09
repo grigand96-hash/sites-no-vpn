@@ -895,7 +895,7 @@ enum BrowserCookies {
 
 struct ProbeRow: Identifiable { let entry: String; let labels: [String]; let note: String; var checked: Bool; var id: String { entry } }
 
-final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowDelegate {
+final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     static var current: Probe?
     let site: String
     let webView: WKWebView
@@ -905,6 +905,11 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
     @Published var phase = 0  // 0 — смотрим сайт, 1 — анализ, 2 — выбор
     @Published var rows: [ProbeRow] = []
     @Published var status = ""
+    @Published var loading = false
+    @Published var loadNote = ""  // почему страница не открылась; пусто, пока всё идёт нормально
+    private var stall: DispatchWorkItem?
+    private let startURL: URL?
+    private var triedWWW = false
     private var baseline = Set<String>()
     private var timer: Timer?
 
@@ -923,6 +928,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
 
     init(site: String, url: String) {
         self.site = site
+        startURL = URL(string: url)
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()  // вход запоминается между проверками
         cfg.mediaTypesRequiringUserActionForPlayback = []
@@ -932,6 +938,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
         super.init()
         cfg.userContentController.add(self, name: "hosts")
+        webView.navigationDelegate = self
         baseline = Probe.webkitIPs()
         let store = cfg.websiteDataStore.httpCookieStore
         DispatchQueue.global().async {
@@ -966,6 +973,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
 
     func windowWillClose(_ notification: Notification) {
         timer?.invalidate()
+        stall?.cancel()
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "hosts")
         if Probe.current === self { Probe.current = nil }
@@ -973,6 +981,42 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         if let h = message.body as? String, h.contains(".") { hosts.insert(h.lowercased()) }
+    }
+
+    // Сайт уже идёт мимо VPN, и если напрямую он не отвечает, страница молча висит. Сначала пробуем адрес с www:
+    // у голого домена бывают свои адреса, которые висят, пока www открывается (так было с twitch.tv). Потом говорим прямо.
+    func webView(_ w: WKWebView, didStartProvisionalNavigation n: WKNavigation!) {
+        loading = true; loadNote = ""
+        stall?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.loading else { return }
+            if !self.triedWWW, w.url == nil || w.url == self.startURL, let u = self.startURL, let host = u.host,
+               !host.hasPrefix("www."), var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+                self.triedWWW = true
+                c.host = "www." + host
+                if let alt = c.url { w.stopLoading(); w.load(URLRequest(url: alt)); return }
+            }
+            self.loadNote = "\(self.site) не отвечает напрямую, мимо VPN. Можно подождать ещё или попробовать снова. "
+                + "Если сайт не открывается и в обычном браузере, без VPN он не работает: уберите его из списка."
+        }
+        stall = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: item)
+    }
+
+    func webView(_ w: WKWebView, didCommit n: WKNavigation!) { loading = false; loadNote = ""; stall?.cancel() }
+
+    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError error: Error) { loadFailed(error) }
+    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError error: Error) { loadFailed(error) }
+
+    /// Пока страница ни разу не открылась, у WebView нет адреса и reload() ничего не делает.
+    func retry() {
+        if let u = webView.url ?? startURL { webView.stopLoading(); webView.load(URLRequest(url: u)) }
+    }
+
+    private func loadFailed(_ error: Error) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }  // отменили сами: идёт новая загрузка
+        loading = false; stall?.cancel()
+        loadNote = "\(site) не открылся напрямую, мимо VPN: \(error.localizedDescription)"
     }
 
     /// Удалённые IPv4-адреса сетевого процесса WebKit: так видно и то, что плеер качает мимо JS (HLS).
@@ -997,9 +1041,10 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, NSWindowD
     }
 
     func analyze() {
+        let items = Array(hosts) + Array(ips)
+        guard !items.isEmpty else { status = "Страница ничего не загрузила: разбирать нечего."; return }
         phase = 1; status = "Ищу, кому принадлежат адреса…"
         timer?.invalidate()
-        let items = Array(hosts) + Array(ips)
         DispatchQueue.global().async {
             let (code, out) = sh("/usr/bin/python3", [scriptURL.path, "--cache", cacheURL.path, "--site", self.site, "--suggest"] + items)
             var rows: [ProbeRow] = []
@@ -1051,7 +1096,9 @@ struct ProbeView: View {
                         if !p.status.isEmpty { Text(p.status).font(.caption).foregroundStyle(.secondary) }
                         Text("найдено адресов: \(p.hosts.count + p.ips.count)").font(.caption).foregroundStyle(.secondary)
                     }
+                    if p.loading { ProgressView().controlSize(.small) }
                     Button("Найти адреса") { p.analyze() }.buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(p.hosts.isEmpty && p.ips.isEmpty)
                 } else if p.phase == 1 {
                     ProgressView().controlSize(.small); Text(p.status).font(.callout)
                 } else {
@@ -1076,7 +1123,18 @@ struct ProbeView: View {
                     }
                 }
             } else {
-                WebViewBox(view: p.webView)
+                ZStack {
+                    WebViewBox(view: p.webView)
+                    if !p.loadNote.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark").font(.system(size: 34)).foregroundStyle(.secondary)
+                            Text(p.loadNote).multilineTextAlignment(.center).frame(maxWidth: 460)
+                            Button("Попробовать ещё раз") { p.retry() }
+                        }
+                        .padding(28)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                }
             }
         }
         .frame(minWidth: 700, minHeight: 500)

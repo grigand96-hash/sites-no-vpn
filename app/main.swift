@@ -16,6 +16,9 @@ let dataDir: URL = {
 }()
 let sitesURL = dataDir.appendingPathComponent("sites.txt")
 let cidrsURL = dataDir.appendingPathComponent("bypass-cidrs.txt")
+/// Сайт, открытый разово: живёт, пока открыто его окно. Файл есть только в это время.
+let tempURL = dataDir.appendingPathComponent("temp-sites.txt")
+var resolverArgs: [String] { [scriptURL.path, "--sites", sitesURL.path, "--also", tempURL.path, "--cidrs-out", cidrsURL.path, "--cache", cacheURL.path] }
 let cacheURL = home.appendingPathComponent("Library/Caches/sites-no-vpn-as.json")
 let scriptURL = Bundle.main.url(forResource: "resolve-sites", withExtension: "py")!
 let daemonLabel = "local.sites-no-vpn.bypass"
@@ -158,27 +161,84 @@ final class Model: ObservableObject {
         try? out.write(to: sitesURL, atomically: true, encoding: .utf8)
     }
 
-    func add() {
+    /// Разбирает поле ввода: (домен, адрес для открытия). Поле при этом очищается.
+    private func takeInput() -> (String, String)? {
         var s = newSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let u = URL(string: s), let host = u.host { s = host }
         if s.hasPrefix("www.") { s.removeFirst(4) }
         s = s.split(separator: "/").first.map(String.init) ?? s
         let url = newSite.contains("://") ? newSite.trimmingCharacters(in: .whitespacesAndNewlines) : "https://\(s)"
         newSite = ""
-        guard !s.isEmpty else { return }
-        guard !sites.contains(where: { $0.name == s }) else { Probe.open(site: s, url: url); return }
-        sites.append(Site(name: s)); save()
-        // Окно открываем, когда сайт уже идёт мимо VPN: иначе страница загрузится через VPN и проверка будет нечестной.
-        apply {
-            DispatchQueue.global().async {
-                for _ in 0..<15 {
-                    let out = sh("/sbin/route", ["-n", "get", s]).1
-                    if out.contains("interface: en") { break }
-                    Thread.sleep(forTimeInterval: 1)
-                }
-                DispatchQueue.main.async { Probe.open(site: s, url: url) }
+        return s.isEmpty ? nil : (s, url)
+    }
+
+    /// Окно открываем, когда сайт уже идёт мимо VPN: иначе страница загрузится через VPN.
+    private func openWhenDirect(_ s: String, _ url: String, temp: Bool) {
+        DispatchQueue.global().async {
+            for _ in 0..<15 {
+                let out = sh("/sbin/route", ["-n", "get", s]).1
+                if out.contains("interface: en") { break }
+                Thread.sleep(forTimeInterval: 1)
+            }
+            DispatchQueue.main.async {
+                if temp && self.tempSite?.name != s { return }
+                Probe.open(site: s, url: url, temp: temp)
             }
         }
+    }
+
+    func add() {
+        guard let (s, url) = takeInput() else { return }
+        guard !sites.contains(where: { $0.name == s }) else { Probe.open(site: s, url: url); return }
+        if tempSite?.name == s { keepTemp(); return }
+        sites.append(Site(name: s)); save()
+        apply { self.openWhenDirect(s, url, temp: false) }
+    }
+
+    // MARK: Разовое открытие: сайт идёт мимо VPN, пока открыто его окно, и в список не попадает.
+
+    @Published var tempSite: Site?
+
+    private func saveTemp() {
+        guard let t = tempSite else { try? FileManager.default.removeItem(at: tempURL); return }
+        let out = ([t.name] + t.extras.map { "\($0)  \(parentMark)\(t.name)" }).joined(separator: "\n") + "\n"
+        try? out.write(to: tempURL, atomically: true, encoding: .utf8)
+    }
+
+    func openOnce() {
+        guard let (s, url) = takeInput() else { return }
+        guard !sites.contains(where: { $0.name == s }) else { Probe.open(site: s, url: url); return }
+        guard installed else { error = "Сначала включите службу кнопкой «Включить»."; return }
+        if let c = Probe.current, c.temp { c.temp = false }  // прежний разовый сайт заменяем без лишнего пересчёта
+        Probe.current?.window?.close()
+        tempSite = Site(name: s); saveTemp()
+        apply(install: false) { self.openWhenDirect(s, url, temp: true) }
+    }
+
+    func addTempExtras(_ entries: [String], then done: @escaping () -> Void) {
+        guard var t = tempSite else { return }
+        for e in entries where !t.extras.contains(e) && e != t.name { t.extras.append(e) }
+        tempSite = t; saveTemp(); apply(install: false, then: done)
+    }
+
+    /// Окно разового сайта закрыли: возвращаем его под VPN.
+    func endTemp() {
+        guard tempSite != nil else { return }
+        tempSite = nil; saveTemp(); apply(install: false)
+    }
+
+    /// Разовый сайт оставляем в списке насовсем. Маршруты уже стоят, пересчёт не нужен.
+    func keepTemp() {
+        guard let t = tempSite else { return }
+        tempSite = nil
+        if !sites.contains(where: { $0.name == t.name }) { sites.append(t) }
+        save(); saveTemp()
+    }
+
+    /// После вылета или выхода с открытым разовым окном: убираем хвост при запуске.
+    func cleanupTemp() {
+        guard tempSite == nil, FileManager.default.fileExists(atPath: tempURL.path) else { return }
+        saveTemp(); apply(install: false)
     }
 
     func addExtras(_ site: String, _ entries: [String]) {
@@ -293,12 +353,13 @@ final class Model: ObservableObject {
         return code == 0
     }
 
-    func apply(then done: (() -> Void)? = nil) {
+    private let applyQueue = DispatchQueue(label: "apply")  // пересчёты по очереди: иначе старый может затереть новый
+    func apply(install: Bool = true, then done: (() -> Void)? = nil) {
         busy = true; error = ""; log = "Ищу адреса сайтов…"
-        DispatchQueue.global().async {
-            let (code, out) = sh("/usr/bin/python3", [scriptURL.path, "--sites", sitesURL.path, "--cidrs-out", cidrsURL.path, "--cache", cacheURL.path])
+        applyQueue.async {
+            let (code, out) = sh("/usr/bin/python3", resolverArgs)
             var ok = code == 0
-            if ok && !self.daemonIsCurrent() {
+            if ok && install && !self.daemonIsCurrent() {
                 ok = self.installDaemon()
             }
             Thread.sleep(forTimeInterval: 3) // служба подхватывает изменения сама
@@ -506,6 +567,8 @@ struct ContentView: View {
                 TextField("Сайт или ссылка, например boosty.to", text: $m.newSite)
                     .textFieldStyle(.plain).onSubmit { m.add() }
                 if !m.newSite.isEmpty {
+                    Button("Разово") { m.openOnce() }.controlSize(.small).disabled(m.busy)
+                        .help("Открыть сайт без VPN один раз, не добавляя в список. Закроете окно, и он снова пойдёт через VPN.")
                     Button("Добавить") { m.add() }.buttonStyle(.borderedProminent).controlSize(.small).disabled(m.busy)
                 }
             }
@@ -525,8 +588,28 @@ struct ContentView: View {
             }
             .frame(height: m.sites.isEmpty ? 120 : min(CGFloat(m.sites.count) * 46 + 4, 320))
 
+            if let t = m.tempSite {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.checkmark").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(t.name).font(.system(.body, design: .rounded).weight(.medium))
+                        Text("Открыт разово. Закроете его окно, и он вернётся под VPN.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("В список") { if let p = Probe.current, p.temp { p.keep() } else { m.keepTemp() } }.controlSize(.small)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+            }
+
             if details {
                 VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Настройки и подробности").font(.callout.weight(.semibold))
+                        Spacer()
+                        Button("Скрыть") { withAnimation { det.on = false } }.controlSize(.small)
+                            .keyboardShortcut(.cancelAction)
+                    }
                     HStack {
                         Text("Проверять маршруты раз в").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         Picker("", selection: Binding(
@@ -900,6 +983,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigat
     let site: String
     let webView: WKWebView
     var window: NSWindow!
+    @Published var temp = false  // сайт открыт разово: при закрытии окна вернётся под VPN
     @Published var hosts = Set<String>()
     @Published var ips = Set<String>()
     @Published var phase = 0  // 0 — смотрим сайт, 1 — анализ, 2 — выбор
@@ -955,12 +1039,13 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigat
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollConnections() }
     }
 
-    static func open(site: String, url: String) {
+    static func open(site: String, url: String, temp: Bool = false) {
         current?.window?.close()
         let p = Probe(site: site, url: url)
+        p.temp = temp
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 780),
                          styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = "Проверка сайта \(site)"
+        w.title = temp ? "\(site) без VPN" : "Проверка сайта \(site)"
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: ProbeView(p: p))
         w.delegate = p
@@ -977,6 +1062,7 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigat
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "hosts")
         if Probe.current === self { Probe.current = nil }
+        if temp { temp = false; Model.shared.endTemp() }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1050,7 +1136,8 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigat
             var rows: [ProbeRow] = []
             if code == 0, let line = out.split(separator: "\n").last, let data = line.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                let existing = Set(Model.shared.sites.first { $0.name == self.site }?.extras ?? [])
+                let known = Model.shared.tempSite?.name == self.site ? Model.shared.tempSite : Model.shared.sites.first { $0.name == self.site }
+                let existing = Set(known?.extras ?? [])
                 rows = arr.compactMap { d in
                     guard let e = d["entry"] as? String, !existing.contains(e) else { return nil }
                     return ProbeRow(entry: e, labels: d["labels"] as? [String] ?? [], note: d["note"] as? String ?? "",
@@ -1067,9 +1154,21 @@ final class Probe: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigat
     }
 
     func commit() {
-        Model.shared.addExtras(site, rows.filter { $0.checked }.map { $0.entry })
-        window.close()
+        let entries = rows.filter { $0.checked }.map { $0.entry }
+        guard temp else { Model.shared.addExtras(site, entries); window.close(); return }
+        // Разовый сайт: окно остаётся, страница перезагружается уже с новыми адресами мимо VPN.
+        phase = 1; status = "Пускаю найденное мимо VPN…"
+        Model.shared.addTempExtras(entries) { self.backToSite(reload: true) }
     }
+
+    func backToSite(reload: Bool) {
+        rows = []; status = ""; phase = 0
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollConnections() }
+        if reload { webView.reload() }
+    }
+
+    func keep() { temp = false; Model.shared.keepTemp(); window.title = "Проверка сайта \(site)" }
 }
 
 struct WebViewBox: NSViewRepresentable {
@@ -1085,8 +1184,9 @@ struct ProbeView: View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(p.phase == 2 ? "Что добавить к \(p.site)" : "Покажите, что грузит \(p.site)").font(.headline)
-                    Text(p.phase == 2 ? "Отмеченное пойдёт мимо VPN вместе с сайтом."
+                    Text(p.phase == 2 ? "Что добавить к \(p.site)" : p.temp ? "\(p.site) открыт без VPN на один раз" : "Покажите, что грузит \(p.site)").font(.headline)
+                    Text(p.phase == 2 ? (p.temp ? "Отмеченное пойдёт мимо VPN, пока открыто это окно." : "Отмеченное пойдёт мимо VPN вместе с сайтом.")
+                         : p.temp ? "В список он не попадёт: закроете окно, и сайт снова пойдёт через VPN. Если видео или картинки не грузятся, нажмите «Найти адреса»."
                          : "Зайдите туда, где не работает без этого шага: включите видео, откройте плеер. Потом нажмите «Найти адреса».")
                         .font(.callout).foregroundStyle(.secondary)
                 }
@@ -1097,12 +1197,19 @@ struct ProbeView: View {
                         Text("найдено адресов: \(p.hosts.count + p.ips.count)").font(.caption).foregroundStyle(.secondary)
                     }
                     if p.loading { ProgressView().controlSize(.small) }
-                    Button("Найти адреса") { p.analyze() }.buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(p.hosts.isEmpty && p.ips.isEmpty)
+                    if p.temp {
+                        Button("Оставить в списке") { p.keep() }.controlSize(.large)
+                            .help("Сайт останется в списке и будет открываться мимо VPN всегда")
+                        Button("Найти адреса") { p.analyze() }.controlSize(.large)
+                            .disabled(p.hosts.isEmpty && p.ips.isEmpty)
+                    } else {
+                        Button("Найти адреса") { p.analyze() }.buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(p.hosts.isEmpty && p.ips.isEmpty)
+                    }
                 } else if p.phase == 1 {
                     ProgressView().controlSize(.small); Text(p.status).font(.callout)
                 } else {
-                    Button("Отмена") { p.window.close() }
+                    Button("Отмена") { if p.temp { p.backToSite(reload: false) } else { p.window.close() } }
                     Button("Добавить отмеченное") { p.commit() }.buttonStyle(.borderedProminent).controlSize(.large)
                         .disabled(!p.rows.contains { $0.checked })
                 }
@@ -1267,11 +1374,22 @@ enum MainWindow {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         Updater.shared.start()
+        DispatchQueue.main.async { Model.shared.cleanupTemp() }
         // При автозапуске окно не показываем, только когда приложение открыл человек.
         let ev = NSAppleEventManager.shared().currentAppleEvent
         let atLogin = ev?.eventID == AEEventID(kAEOpenApplication)
             && ev?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
         if Model.shared.hideIcon && !atLogin { DispatchQueue.main.async { MainWindow.show() } }
+    }
+
+    /// Выходим с открытым разовым окном: возвращаем сайт под VPN отдельным процессом, он переживёт приложение.
+    func applicationWillTerminate(_ n: Notification) {
+        guard FileManager.default.fileExists(atPath: tempURL.path) else { return }
+        try? FileManager.default.removeItem(at: tempURL)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3"); p.arguments = resolverArgs
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run()
     }
 
     /// Повторный запуск уже работающего приложения (Finder, Spotlight).

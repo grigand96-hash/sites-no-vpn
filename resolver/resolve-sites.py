@@ -232,6 +232,7 @@ def main():
     ap.add_argument("--base", default="", help="WireGuard-конфиг: его Endpoint/DNS/Address не исключаются")
     ap.add_argument("--out", help="куда записать WireGuard-конфиг с исключениями (нужен --base)")
     ap.add_argument("--sites", default=str(HERE / "sites.txt"))
+    ap.add_argument("--also", help="ещё один список сайтов, если файл есть (сайты, открытые разово)")
     ap.add_argument("--cache", help="файл кэша сетей AS")
     ap.add_argument("--cidrs-out", help="только записать список подсетей для обхода VPN (для службы vpn-bypass)")
     ap.add_argument("--suggest", nargs="+", metavar="HOST_OR_IP", help="подсказать, что добавить к сайту (JSON)")
@@ -253,7 +254,8 @@ def main():
 
     excludes = []
     domains = []
-    for item, extra in load_sites(Path(args.sites)):
+    also = load_sites(Path(args.also)) if args.also and Path(args.also).exists() else []
+    for item, extra in load_sites(Path(args.sites)) + also:
         if m := re.fullmatch(r"(?i)AS(\d+)", item):
             pf = as_prefixes(int(m.group(1)))
             excludes += [ip.ip_network(p) for p in pf]
